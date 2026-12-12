@@ -1,3 +1,10 @@
+import { readFileSync } from 'node:fs';
+
+// Both the development tree and the standalone package identify their own build.
+export const PACKAGE_VERSION = JSON.parse(
+  readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
+).version;
+
 export const MINIMUM_CLAUDE_VERSION = Object.freeze([2, 1, 325]);
 export const MINIMUM_CODEX_VERSION = Object.freeze([0, 171, 0]);
 

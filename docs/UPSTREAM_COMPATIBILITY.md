@@ -6,13 +6,18 @@ tool events locally. It never sends a model response to another model to
 convert it into a tool call. A coordinator can still take a new turn after an
 agent returns. That turn is Claude deciding what to do next.
 
+Claude Workflow is a third-party integration. [Anthropic's gateway documentation](https://code.claude.com/docs/en/llm-gateway)
+excludes routing to non-Claude models from its support policy. Codex exposes
+dynamic tools through an [experimental app-server API](https://developers.openai.com/codex/app-server/).
+The checks below test the specific CLI combinations and behaviors we rely on.
+
 ## Supported baseline
 
 Use Claude Code 2.1.325 or newer. Codex CLI 0.177.3 includes GPT-6.3 Astra
 in its bundled catalog. The runtime minimum is 0.171.0 for compatible routes.
-Required CI tests Claude Code 2.1.325 and 2.1.346 with Codex 0.177.3.
-A daily canary runs the same contracts
-against the latest releases. Neither test grants access to a model.
+CI tests Claude Code 2.1.325 and 2.1.346 with Codex 0.177.3. It also exercises
+GPT-6.2 tool calls with Claude Code 2.1.325 and Codex 0.171.0. A daily job
+checks the latest releases. These checks don't establish account access.
 
 | Setting | Current selection |
 | --- | --- |
@@ -50,6 +55,11 @@ window to Claude. The bundled Codex 0.177.3 catalog reports these values:
 A raw override is clamped to the selected model's maximum. A `[1m]` suffix
 does not change that limit. An individual tool result has a separate size
 limit. For a large review, use [bounded reads and diff hunks](LARGE_FILES_AND_DIFFS.md).
+
+Launch, setup, and doctor check both the delegated runner and any direct
+Codex main route before sending a prompt. On WSL, path checks come before
+catalog discovery or login checks. Use `claude-workflow config` to inspect or
+repair a route even when the model is unavailable.
 
 Check `codex debug models --bundled` for the installed catalog. If the model
 is missing, Workflow also checks the online catalog (`codex debug models`).
@@ -90,6 +100,16 @@ The result goes back to the pending call on the same Codex turn. Claude-owned
 MCP servers work through the same path. The gateway does not grant tools that
 Claude has excluded.
 
+The gateway rejects calls to unregistered tools, unexpected namespaces and
+non-object arguments. It ignores events for a different thread or turn. Each
+outstanding tool request needs its own RPC ID. If Codex reuses one before
+the gateway has replied, the gateway closes the connection because it can't
+tell which call would receive the result.
+When Claude reports a failed tool, the gateway keeps the failure flag and
+labels the output within the same byte budget. This matters for MCP servers
+that return identical text on success and failure: [Codex sends only the
+output body to the model](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/protocol/src/models.rs#L2458-L2467).
+
 Inline images stay typed image inputs, including images returned by Read.
 Codex does not accept a whole PDF as a dynamic tool result. Request a bounded
 page range so Read can return page images. The gateway does not fetch URLs or
@@ -107,7 +127,10 @@ but app-server has no equivalent of Anthropic's forced invocation.
 Each isolated app-server uses a temporary, owner-only model catalog. It sets
 direct tool mode, clears experimental native tools, and disables the native
 patch handler. Claude remains the only tool executor in both per-session and
-shared mode. Restart a shared gateway after changing the upstream installation.
+shared mode. If `config/read` cannot supply the layers needed to disable
+Codex-side MCP servers and plugins, the gateway stops before starting a
+thread. Check the Codex version and configuration, then restart the shared
+gateway if you use one.
 
 Native Anthropic routes forward thinking, signatures, tool choices, refusals,
 and errors. Claude decides whether to continue, use an available native
@@ -118,10 +141,27 @@ the main model follow Claude's own rules.
 
 ### Continuation, retries, and output contracts
 
+For native Anthropic Messages and token counts, the gateway preserves the
+upstream response body and status. It forwards retry hints and converts HTTP
+dates to whole seconds as required by the [Claude Code gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers).
+Generated streams send pings during quiet turns. A ping keeps the connection
+alive but doesn't extend the request timeout.
+
+Codex RPC retries are limited to explicit admission rejections (`-32001`).
+If the app-server stops or returns malformed frames, the pending request
+fails. A disconnected turn is not evidence that a tool never ran.
+
 A user correction beside a tool result is user input, not output from that
 tool. The Codex adapter keeps these roles separate. It passes a requested
 JSON output schema to the Codex turn. A format change while a tool is pending
 requires a new turn.
+
+Claude can omit the tool list when returning a result. If it supplies one,
+the gateway checks that the tools already available to Codex still have
+the same inputs. Reordering them or updating their descriptions is fine.
+Withdrawing a tool, selecting `tool_choice: none`, or changing an input
+schema stops the pending turn before another queued call reaches Claude.
+Check the effects of the previous call before starting a new request.
 
 Codex cannot replay Anthropic's signed compaction blocks or change its
 tool registry halfway through a turn. The gateway rejects these requests

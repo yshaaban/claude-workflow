@@ -468,6 +468,15 @@ rl.on('line', function onLine(line) {
       { id: message.id, result: { turn: { id: turnId } } },
       { method: 'error', params: { turnId: 'other-turn', willRetry: false, error: { message: 'not our failure' } } },
       { method: 'turn/completed', params: { turnId, turn: { id: 'other-turn', status: 'completed' } } },
+      ...[
+        { threadId: 'stale' }, { namespace: 'other' }, { arguments: [] },
+        { arguments: null }, { arguments: 'not an object' }, { callId: '  ' }
+      ].map((override, index) => ({
+        id: 910 + index, method: 'item/tool/call', params: {
+          threadId: 'thread-' + process.pid, turnId, callId: 'call_immediate',
+          tool: 'ext_tool_001', arguments: {}, ...override
+        }
+      })),
       { method: 'rawResponse/completed', params: {
         threadId: 'thread-' + process.pid,
         turnId,
@@ -485,8 +494,12 @@ rl.on('line', function onLine(line) {
         callId: 'call_immediate',
         tool: 'ext_tool_001',
         arguments: { command: 'printf immediate' }
-      } }
+      } },
+      ...(${JSON.stringify(terminal)} === 'before_delivery' ? [
+        { method: 'turn/completed', params: { turn: { id: turnId, status: 'completed' } } }
+      ] : [])
     ]);
+    if (${JSON.stringify(terminal)} === 'before_delivery') return;
     setTimeout(function emitSeparateParallelCall() {
       send({ id: 902, method: 'item/tool/call', params: {
         turnId,
@@ -508,10 +521,14 @@ rl.on('line', function onLine(line) {
         } });
       } else {
         sendBatch([
+          { method: 'turn/completed', params: { threadId: 'stale', turn: { id: turnId, status: 'failed' } } },
+          { id: 916, method: 'item/tool/call', params: {
+            threadId: 'stale', turnId, callId: 'stale', tool: 'ext_tool_001', arguments: {}
+          } },
           { method: 'error', params: { turnId: 'other-turn', willRetry: false, error: { message: 'not our failure' } } },
           { method: 'turn/completed', params: { turnId, turn: { id: 'other-turn', status: 'completed' } } },
           { method: 'error', params: { turnId, willRetry: true, error: { message: 'reconnecting' } } },
-          // The rejection of this unknown RPC acknowledges all three preceding
+          // The rejection of this unknown RPC acknowledges the preceding
           // notifications before the test sends a real tool result.
           { id: 904, method: 'fixture/barrier', params: {} }
         ]);
@@ -520,7 +537,7 @@ rl.on('line', function onLine(line) {
     return;
   }
   if (message.error) {
-    log({ event: 'rpc_rejected', id: message.id });
+    log({ event: 'rpc_rejected', id: message.id, code: message.error.code });
     return;
   }
   if ((message.id === 901 || message.id === 902) && message.result) {
@@ -780,7 +797,8 @@ async function testToolBoundaryCompletesWithoutFixedDelay() {
       cache_read_input_tokens: 5,
       total_tokens: 35,
     });
-    const boundaryEntries = await readJsonLines(logPath);
+    const boundaryEntries = (await readJsonLines(logPath)).filter(e => e.event === 'thread_start');
+    assert.equal(boundaryEntries.length, 1);
     assert.equal(
       boundaryEntries.every((entry) => entry.experimentalRawEvents === false),
       true,
@@ -790,19 +808,27 @@ async function testToolBoundaryCompletesWithoutFixedDelay() {
       const entries = await readJsonLines(logPath);
       return entries.some((entry) => entry.event === 'rpc_rejected' && entry.id === 904);
     }, 'parallel tool and non-terminal notifications after the first Claude boundary');
+    const invalid = (await readJsonLines(logPath)).filter(e => e.event === 'rpc_rejected' && e.id >= 910);
+    assert.deepEqual(invalid.map(e => e.id), [910, 911, 912, 913, 914, 915, 916]);
+    assert.ok(invalid.every(e => e.code === -32602));
 
     const second = await manager.processRequest(
       request('immediate-tool'),
-      toolResultBody('call_immediate', 'IMMEDIATE_RESULT', tools),
+      toolResultBody('call_immediate', 'IMMEDIATE_RESULT', [
+        { name: 'Read', input_schema: { type: 'object' } },
+        {
+          name: 'Bash',
+          description: 'Updated shell command description.',
+          input_schema: { properties: { command: { type: 'string' } }, type: 'object' },
+        },
+      ]),
       route()
     );
     assert.equal(second.type, 'tool_use');
     assert.equal(second.toolCall.id, 'call_parallel');
-    const continued = await manager.processRequest(
-      request('immediate-tool'),
-      toolResultBody('call_parallel', 'PARALLEL_RESULT', tools),
-      route()
-    );
+    const resultOnly = toolResultBody('call_parallel', 'PARALLEL_RESULT');
+    delete resultOnly.tools;
+    const continued = await manager.processRequest(request('immediate-tool'), resultOnly, route());
     assert.equal(continued.type, 'final');
     assert.equal(continued.text, 'AFTER_TOOL');
     assert.deepEqual(continued.usage, {
@@ -1282,7 +1308,7 @@ async function testCappedImageResultRecovery() {
     }
     const outputs = (await readJsonLines(log)).filter(e => e.event === 'tool_result');
     assert.deepEqual(outputs.map(e => e.success), [true, false]);
-    assert.match(outputs[1].text, /^Image omitted:/u);
+    assert.match(outputs[1].text, /^Tool error: Image omitted:/u);
     assert.ok(Buffer.byteLength(outputs[1].text) <= 64);
     await manager.processRequest(request('images-replay'), transcript, route());
     const replay = (await readJsonLines(log)).filter(e => e.event === 'turn_input').at(-1).input;
@@ -1386,6 +1412,55 @@ async function testPdfToolResultRecovery() {
   }
 }
 
+async function testPendingToolContract() {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-tool-contract-'));
+  try {
+    const tools = [
+      { name: 'Bash', input_schema: { type: 'object', properties: { command: { type: 'string' } } } },
+      { name: 'Read', input_schema: { type: 'object' } },
+    ];
+    for (const [scenario, change] of Object.entries({
+      before_delivery: null,
+      empty: { tools: [] },
+      none: { tools: undefined, tool_choice: { type: 'none' } },
+      narrowed: { tool_choice: { type: 'tool', name: 'Read' } },
+      changed: { tools: [{ ...tools[0], input_schema: { type: 'object' } }, tools[1]] },
+    })) {
+      const command = path.join(directory, 'fake-' + scenario);
+      const log = path.join(directory, scenario + '.jsonl');
+      await makeExecutable(command, immediateToolAppServer(log, change ? null : scenario));
+      const manager = trackManager(new CodexSessionManager(managerConfig(command, directory)));
+      try {
+        const req = request('contract-' + scenario);
+        const initial = body('Run the tool immediately.', tools);
+        if (!change) {
+          await assert.rejects(manager.processRequest(req, initial, route()),
+            error => error.status === 502 && /pending tool call/u.test(error.message));
+        } else {
+          const first = await manager.processRequest(req, initial, route());
+          assert.equal(first.toolCall.id, 'call_immediate');
+          await waitFor(async () => (await readJsonLines(log)).some(e => e.event === 'rpc_rejected' && e.id === 904),
+            'confirmation that the parallel Bash call is queued');
+          const result = toolResultBody(first.toolCall.id, 'already ran', tools);
+          for (const attempt of [{ ...result, ...change }, result, initial]) {
+            await assert.rejects(manager.processRequest(req, attempt, route()),
+              error => error.status === 400 && error.unsafeToReplayToolTurn && error.retryable === false &&
+                /tool may already have run/u.test(error.message));
+          }
+        }
+        assert.equal(manager.sessions.size, 0);
+        const events = await readJsonLines(log);
+        assert.equal(events.filter(e => e.event === 'thread_start').length, 1);
+        assert.equal(events.some(e => e.event === 'tool_result'), false);
+      } finally {
+        await manager.close();
+      }
+    }
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
+
 async function testTerminatedTurnDoesNotReplayTools() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-terminal-tool-'));
   try {
@@ -1409,7 +1484,7 @@ async function testTerminatedTurnDoesNotReplayTools() {
             error => error.status === 400 && /tool may already have run/u.test(error.message));
         }
         const events = await readJsonLines(log);
-        assert.deepEqual(events.filter(e => e.event === 'rpc_rejected').map(e => e.id), [901, 902, 903]);
+        assert.deepEqual(events.filter(e => e.event === 'rpc_rejected' && e.id < 910).map(e => e.id), [901, 902, 903]);
         assert.equal(events.filter(e => e.event === 'thread_start').length, 1);
         assert.equal(events.some(e => e.event === 'tool_result'), false);
         const newWork = await manager.processRequest(req, body('Start a different task.', tools), route());
@@ -1538,6 +1613,8 @@ try {
     await testPhaseAwareAgentMessages();
     beginStage('immediate tool boundary');
     await testToolBoundaryCompletesWithoutFixedDelay();
+    beginStage('pending tool contract and premature completion');
+    await testPendingToolContract();
     beginStage('legacy tool boundary');
     await testLegacyToolBoundaryCompletesWithoutRawEvents();
     beginStage('StructuredOutput schema retry');

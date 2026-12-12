@@ -403,23 +403,28 @@ function estimateConservativeInputTokens(requestBody) {
   return Math.max(1, Buffer.byteLength(serialized, 'utf8'));
 }
 
-function copyUpstreamResponseHeaders(upstream, res, options = {}) {
+function copyUpstreamResponseHeaders(upstream, res) {
   const exactHeaders = new Set([
     'request-id',
     'retry-after',
     'x-request-id',
     'x-should-retry',
   ]);
-  if (options.preserveContentType) {
-    exactHeaders.add('content-type');
-  }
-
   for (const [name, value] of upstream.headers) {
     if (
       !exactHeaders.has(name) &&
       !name.startsWith('anthropic-ratelimit-') &&
       !name.startsWith('x-ratelimit-')
     ) {
+      continue;
+    }
+    // Claude Code expects delay-seconds. Keep integer values verbatim, but
+    // don't let Date.parse interpret invalid numeric delays as calendar dates.
+    if (name === 'retry-after' && !/^\d+$/u.test(value)) {
+      const deadline = Date.parse(value);
+      if (/^[A-Za-z]{3,9},? .*\d{2}:\d{2}:\d{2}/u.test(value) && Number.isFinite(deadline)) {
+        res.setHeader(name, String(Math.max(0, Math.ceil((deadline - Date.now()) / 1000))));
+      }
       continue;
     }
     res.setHeader(name, value);
@@ -744,6 +749,25 @@ function anthropicCompatibleProviderConfig(config, route) {
   return config[route.providerConfigKey || route.provider] || config.anthropic;
 }
 
+function setAnthropicResponseHeaders(upstream, res, isSse = false) {
+  res.status(upstream.status);
+  copyUpstreamResponseHeaders(upstream, res);
+  const contentType = upstream.headers.get('content-type') ||
+    (isSse ? 'text/event-stream; charset=utf-8' : 'application/json');
+  // An upstream proxy may return HTML instead of an API error. Forward the
+  // original bytes as plain text without serving active content on loopback.
+  const safeType = isSse || /^(?:application\/(?:[\w.+-]+\+)?json|text\/plain)(?:\s*;|$)/iu.test(contentType);
+  res.setHeader('content-type', safeType ? contentType : 'text/plain; charset=utf-8');
+}
+
+async function sendAnthropicJsonResponse(upstream, res) {
+  // Claude matches the upstream's capability-rejection wording. Preserve
+  // error bodies, including plain text and empty replies, without JSON wrapping.
+  const body = Buffer.from(await upstream.arrayBuffer());
+  setAnthropicResponseHeaders(upstream, res);
+  res.end(body);
+}
+
 async function proxyAnthropicCompatibleJson(req, res, config, route, signal) {
   const providerConfig = anthropicCompatibleProviderConfig(config, route);
   const url = anthropicCompatibleRequestUrl(providerConfig.baseUrl, 'v1/messages', req);
@@ -754,9 +778,7 @@ async function proxyAnthropicCompatibleJson(req, res, config, route, signal) {
     signal
   );
 
-  const body = await safeJson(upstream);
-  copyUpstreamResponseHeaders(upstream, res);
-  res.status(upstream.status).json(body);
+  await sendAnthropicJsonResponse(upstream, res);
 }
 
 async function proxyAnthropicCompatibleStream(req, res, config, route, signal) {
@@ -774,11 +796,7 @@ async function proxyAnthropicCompatibleStream(req, res, config, route, signal) {
     /^text\/event-stream(?:\s*;|\s*$)/iu.test(upstreamContentType) ||
     (upstream.ok && upstreamContentType === '');
 
-  res.status(upstream.status);
-  copyUpstreamResponseHeaders(upstream, res, { preserveContentType: true });
-  if (isSseResponse && !upstreamContentType) {
-    res.setHeader('content-type', 'text/event-stream; charset=utf-8');
-  }
+  setAnthropicResponseHeaders(upstream, res, isSseResponse);
   if (isSseResponse) {
     res.setHeader('cache-control', 'no-cache');
     res.setHeader('connection', 'keep-alive');
@@ -817,6 +835,31 @@ function configuredSseKeepaliveIntervalMs(config) {
     return Math.max(1, Math.trunc(configured));
   }
   return DEFAULT_SSE_KEEPALIVE_INTERVAL_MS;
+}
+
+function startGeneratedSse(res, signal, config) {
+  res.status(200);
+  res.setHeader('content-type', 'text/event-stream; charset=utf-8');
+  res.setHeader('cache-control', 'no-cache');
+  res.setHeader('connection', 'keep-alive');
+
+  // Each generated event is a single write. No upstream frame can be split,
+  // even while the translator buffers a partial tool call or hidden reasoning.
+  const heartbeat = setInterval(() => {
+    if (res.writableNeedDrain || res.writableEnded || res.destroyed || signal.aborted) return;
+    void writeResponseChunk(res, SSE_KEEPALIVE_CHUNK).catch(stopHeartbeat);
+  }, configuredSseKeepaliveIntervalMs(config));
+  heartbeat.unref?.();
+  function stopHeartbeat() {
+    clearInterval(heartbeat);
+    signal.removeEventListener('abort', stopHeartbeat);
+    res.off('close', stopHeartbeat);
+    res.off('finish', stopHeartbeat);
+  }
+  signal.addEventListener('abort', stopHeartbeat, { once: true });
+  res.once('close', stopHeartbeat);
+  res.once('finish', stopHeartbeat);
+  return stopHeartbeat;
 }
 
 async function relaySseWithKeepalive(body, res, signal, keepaliveIntervalMs) {
@@ -1319,11 +1362,7 @@ async function streamOpenAiAsAnthropic(req, res, config, route, signal, toolReas
     return;
   }
 
-  res.status(200);
-  res.setHeader('content-type', 'text/event-stream; charset=utf-8');
-  res.setHeader('cache-control', 'no-cache');
-  res.setHeader('connection', 'keep-alive');
-
+  const stopHeartbeat = startGeneratedSse(res, signal, config);
   const state = createStreamState(responseModelForRoute(config, route), `msg_${Date.now()}`);
   const decoder = new TextDecoder();
   let buffer = '';
@@ -1429,6 +1468,8 @@ async function streamOpenAiAsAnthropic(req, res, config, route, signal, toolReas
     }
   } catch (error) {
     throw normalizeAbortError(error, signal);
+  } finally {
+    stopHeartbeat();
   }
 
   if (route.strictCompletion) {
@@ -1526,16 +1567,8 @@ function codexOutcomeToAnthropic(outcome, requestedModel) {
   };
 }
 
-function streamCodexResponse(
-  req,
-  res,
-  signal,
-  requestedModel,
-  codexSessions,
-  route,
-  requestTracer
-) {
-  const state = createStreamState(requestedModel, `msg_${Date.now()}`);
+function handleCodexStream(req, res, config, codexSessions, route, signal, requestTracer) {
+  const state = createStreamState(responseModelForRoute(config, route), `msg_${Date.now()}`);
   let emittedUsage = null;
   let closed = false;
   let eventFailure = null;
@@ -1544,38 +1577,8 @@ function streamCodexResponse(
   const eventFailureReady = new Promise(function waitForEventFailure(resolve) {
     notifyEventFailure = resolve;
   });
-  const heartbeat = setInterval(function emitPing() {
-    if (closed) {
-      return;
-    }
-    void writeSseEvent(res, 'ping', { type: 'ping' }).catch(function stopOnPingFailure() {
-      closed = true;
-      stopHeartbeat();
-    });
-  }, 10_000);
-  heartbeat.unref?.();
-
-  function stopHeartbeat() {
-    clearInterval(heartbeat);
-  }
-
-  if (signal) {
-    signal.addEventListener(
-      'abort',
-      function markClosed() {
-        closed = true;
-        stopHeartbeat();
-      },
-      { once: true }
-    );
-  }
-
-  res.status(200);
-  res.setHeader('content-type', 'text/event-stream; charset=utf-8');
-  res.setHeader('cache-control', 'no-cache');
-  res.setHeader('connection', 'keep-alive');
-  res.on('close', stopHeartbeat);
-  res.on('finish', stopHeartbeat);
+  const stopHeartbeat = startGeneratedSse(res, signal, config);
+  signal.addEventListener('abort', () => { closed = true; }, { once: true });
 
   async function writeUsageDelta(usage, stopReason = null) {
     if (closed) {
@@ -1804,18 +1807,6 @@ async function handleCodexJson(req, res, config, codexSessions, route, requestTr
   res.json(codexOutcomeToAnthropic(outcome, responseModelForRoute(config, route)));
 }
 
-async function handleCodexStream(req, res, config, codexSessions, route, signal, requestTracer) {
-  await streamCodexResponse(
-    req,
-    res,
-    signal,
-    responseModelForRoute(config, route),
-    codexSessions,
-    route,
-    requestTracer
-  );
-}
-
 function resolveRequestRoute(req, config) {
   const route = resolveModelRoute(req.body?.model, config);
   if (config.workflowRunnerAstraFloor && isClaudeWorkflowAgentRequest(req)) {
@@ -1840,9 +1831,7 @@ async function handleCountTokens(req, res, config, signal) {
         { ...req.body, model: route.upstreamModel },
         signal
       );
-      const body = await safeJson(upstream);
-      copyUpstreamResponseHeaders(upstream, res);
-      res.status(upstream.status).json(body);
+      await sendAnthropicJsonResponse(upstream, res);
       return;
     }
     case 'estimate':
@@ -2102,7 +2091,9 @@ export function createGatewayApp(config = loadGatewayConfig(), codexSessions = n
         const formatted = formatAnthropicError(error);
         if (!res.headersSent) {
           if (error.retryable === false) res.setHeader('x-should-retry', 'false');
-          res.status(formatted.status).json(formatted.body);
+          // A generated stream may have picked SSE headers but not emitted
+          // its first event. Early failures are still ordinary JSON errors.
+          res.status(formatted.status).type('application/json').json(formatted.body);
           return;
         }
         if (req.body?.stream === true && responseUsesSseFraming(res)) {

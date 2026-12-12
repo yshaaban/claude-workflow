@@ -14,8 +14,13 @@ input.on('line', line => {
     result = { tools: [{ name: 'record', description: 'Record a verification marker.',
       inputSchema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] } }] };
   } else if (method === 'tools/call' && params.name === 'record') {
-    appendFileSync(process.argv[2], params.arguments.value + '\n');
-    result = { content: [{ type: 'text', text: 'MCP_EXECUTED' }] };
+    if (params.arguments.value === 'reject') {
+      // Only the MCP status tells the caller this neutral payload is a failure.
+      result = { isError: true, content: [{ type: 'text', text: 'MCP_STATUS_17' }] };
+    } else {
+      appendFileSync(process.argv[2], params.arguments.value + '\n');
+      result = { content: [{ type: 'text', text: 'MCP_EXECUTED' }] };
+    }
   } else if (method === 'ping') {
     result = {};
   } else {

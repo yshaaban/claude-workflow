@@ -47,7 +47,7 @@ allowing Git dependencies throughout the dependency tree:
 
 ```bash
 npm install --global --allow-git=root \
-  git+https://github.com/yshaaban/claude-workflow.git#v0.7.0
+  git+https://github.com/yshaaban/claude-workflow.git#v0.7.1
 ```
 
 Use a user-owned npm prefix, nvm, Volta, or another Node version manager if a
@@ -74,6 +74,10 @@ settings. When Bash is available, it also removes historical shell routing and
 refreshes an owned running shared daemon after an upgrade; it never starts a
 stopped shared daemon unless you pass `--shared`. Run `claude-workflow doctor`
 later to repeat the read-only checks.
+
+Each launch checks the Codex version and the configured models before Claude
+receives your prompt. If a model is missing, [choose a compatible runner](#upgrade-and-uninstall)
+or update Codex. A catalog entry doesn't guarantee access on your account.
 
 Already installed? See [Upgrade and uninstall](#upgrade-and-uninstall).
 For a source checkout, see [Development](#development).
@@ -548,6 +552,8 @@ mount:
 
 - the repository and `node_modules`;
 - your home directory and `~/.claude-workflow.env`;
+- any custom `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and the active temporary
+  directory (`TMPDIR`, then `TMP`, then `TEMP`, or `/tmp` by default);
 - npm's cache and global prefix; and
 - shared-gateway state and traces.
 
@@ -559,7 +565,14 @@ npm config get cache
 npm config get prefix
 ```
 
-`claude-workflow setup` rejects mounted Windows paths before changing files.
+The Claude Code npm package uses the filename `claude.exe` even on Linux.
+Use `file -L "$(command -v claude)"` to check the binary behind the link.
+A Linux ELF executable on native storage is fine. If you see a Windows PE
+executable, install Claude Code inside WSL and check your `PATH`.
+
+Launch, setup, doctor, and config check the working directory, executable
+paths, configuration roots, and temporary directory before probing the CLIs.
+Use `claude-workflow config --path` to locate your configuration without a probe.
 Executable scripts use LF line endings and the test suite covers Bash, zsh,
 Linux path handling, Unicode paths, and spaces in installation paths.
 
@@ -651,8 +664,9 @@ streaming, one-call passthrough, large tool results, provider contracts,
 installed Claude clean-home flows, WSL safety, packaging, and self-contained
 GitHub-tag global installation. Live provider calls are excluded from CI.
 
-CI tests Claude Code 2.1.325 and 2.1.346 with Codex CLI 0.177.3 for the required
-installed-client contracts. A separate daily or manually triggered workflow
+CI tests Claude Code 2.1.325 and 2.1.346 with Codex CLI 0.177.3. It also
+checks GPT-6.2 tool calls on Claude Code 2.1.325 and Codex CLI 0.171.0.
+A separate daily or manually triggered workflow
 tests current upstream releases and clean installs from the latest matching
 canonical and mirror tags. Its failures report compatibility drift; they do
 not change the minimum supported versions. A Windows 2025 job installs Ubuntu
@@ -672,7 +686,7 @@ Install the supported GitHub tag and check the version:
 
 ```bash
 npm install --global --allow-git=root \
-  git+https://github.com/yshaaban/claude-workflow.git#v0.7.0
+  git+https://github.com/yshaaban/claude-workflow.git#v0.7.1
 claude-workflow --version
 ```
 

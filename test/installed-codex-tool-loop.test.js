@@ -95,9 +95,11 @@ for (const { model, search = false, coordinator, runnerEffort } of [
       }
       const original = Array.from({ length: 12_000 }, (_, i) => i === 11_989 ? 'TAIL_MARKER' : 'line ' + (i + 1)).join('\n') + '\n';
       await fs.writeFile(file, original);
+      const checkFailure = model === astra && !search && (!coordinator || runnerEffort === 'medium');
       const toolSteps = [
         ['Read', { file_path: file, offset: 11980, limit: 20 }],
         ['Edit', { file_path: file, old_string: 'TAIL_MARKER', new_string: 'CHANGED_MARKER' }],
+        ...(checkFailure ? [['mcp__workflowfixture__record', { value: 'reject' }]] : []),
         ['mcp__workflowfixture__record', { value: 'once' }],
       ];
       const requests = [];
@@ -134,9 +136,16 @@ for (const { model, search = false, coordinator, runnerEffort } of [
             assert.deepEqual(body.input.slice(0, previous.length), previous, 'replayed input prefix changed');
             const output = body.input.find(i => i.type === 'function_call_output' && i.call_id === 'call_' + (step - 1));
             assert.ok(output, 'missing Claude tool result');
-            const prior = toolSteps[step - 1][0];
+            const [prior, args] = toolSteps[step - 1];
             if (prior === 'Read') assert.match(JSON.stringify(output.output), /TAIL_MARKER/u);
-            if (prior === 'mcp__workflowfixture__record') assert.match(JSON.stringify(output.output), /MCP_EXECUTED/u);
+            if (prior === 'mcp__workflowfixture__record') {
+              if (args.value === 'reject') {
+                assert.match(output.output, /^Tool error: [\s\S]*MCP_STATUS_17/u);
+              } else {
+                assert.match(JSON.stringify(output.output), /MCP_EXECUTED/u);
+                assert.doesNotMatch(JSON.stringify(output.output), /Tool error:/u);
+              }
+            }
           }
           let item;
           if (step < toolSteps.length) {
@@ -186,7 +195,9 @@ for (const { model, search = false, coordinator, runnerEffort } of [
       } else {
         Object.assign(env, { ULTRATHINK_GATEWAY_MAIN_PROVIDER: 'codex', ULTRATHINK_GATEWAY_CODEX_MODEL: model,
           ULTRATHINK_GATEWAY_ANTHROPIC_PASSTHROUGH_MODELS: 'none',
-          ...(model.endsWith('-sol') ? { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: astra } : {}) });
+          // Keep the legacy direct-main test runnable on the supported CLI floor,
+          // whose catalog predates GPT-6.3. Coordinated tests cover current defaults.
+          ...(model.endsWith('-sol') ? { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-6.2-astra' } : {}) });
       }
       const mcpConfig = JSON.stringify({ mcpServers: { workflowfixture: { command: process.execPath, args: [mcp, marker] } } });
       let stdout;
@@ -207,7 +218,7 @@ for (const { model, search = false, coordinator, runnerEffort } of [
       assert.equal(result.result, coordinator ? 'COORDINATOR_AGENT_OK' : 'TOOL_LOOP_OK');
       assert.equal(requests.length, toolSteps.length + 1);
       if (coordinator) {
-        assert.deepEqual(turnOrder, ['Agent', 'Read', 'Edit', 'mcp__workflowfixture__record', 'agent answer', 'resume']);
+        assert.deepEqual(turnOrder, ['Agent', ...toolSteps.map(([name]) => name), 'agent answer', 'resume']);
       }
       assert.equal(await fs.readFile(file, 'utf8'), original.replace('TAIL_MARKER', 'CHANGED_MARKER'));
       assert.equal(await fs.readFile(marker, 'utf8'), 'once\n');

@@ -180,6 +180,52 @@ test('an older catalog requires explicit opt-in to the previous Astra generation
   assert.equal(JSON.parse(runCli(['config', '--json'], { env }).stdout).agents.model, 'gpt-6.2-astra');
 });
 
+test('launch rejects unsupported Codex and unavailable effective routes before starting a session', { skip: process.platform === 'win32' }, async (t) => {
+  const home = await temporaryDirectory(t, 'workflow-launch-preflight-');
+  const bin = await installFakeNativeTools(home);
+  const argsFile = path.join(home, 'claude-args');
+  const env = isolatedEnvironment(home, {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    FAKE_CLAUDE_ARGS_FILE: argsFile,
+  });
+  for (const [overrides, reason] of [
+    [{ FAKE_CODEX_VERSION: '0.170.9', FAKE_CODEX_LOGGED_OUT: '1' }, /requires Codex CLI 0\.171\.0 or newer/u],
+    [{ FAKE_LEGACY_ASTRA_ONLY: '1' }, /Neither Codex catalog lists gpt-6\.3-astra\. Update Codex/u],
+    [{ FAKE_CATALOG_OFFLINE: '1' }, /Could not verify gpt-6\.3-astra/u],
+    [{
+      ULTRATHINK_GATEWAY_MAIN_PROVIDER: 'codex',
+      ULTRATHINK_GATEWAY_MAIN_UPSTREAM_MODEL: 'gpt-missing-main',
+    }, /Neither Codex catalog lists gpt-missing-main/u],
+    [{
+      ULTRATHINK_GATEWAY_ROUTE_MAP_JSON: JSON.stringify({
+        'codex-astra': { provider: 'codex', model: 'gpt-missing-runner' },
+      }),
+    }, /Neither Codex catalog lists gpt-missing-runner/u],
+  ]) {
+    const { status, stderr } = runCli(['run', 'must not launch'], { env: { ...env, ...overrides } });
+    assert.equal(status, 1, stderr);
+    assert.match(stderr, reason);
+    assert.doesNotMatch(stderr, /gateway ready/u);
+    assert.equal(fs.existsSync(argsFile), false);
+  }
+  // The default model is missing, but neither selected route needs it.
+  const log = path.join(home, 'native.log');
+  const legacy = runCli(['run', 'launch with older pin'], { env: {
+    ...env, FAKE_LEGACY_ASTRA_ONLY: '1', FAKE_NATIVE_ENV_FILE: log,
+    ULTRATHINK_GATEWAY_CODEX_CWD: bin,
+    ULTRATHINK_GATEWAY_CODEX_COMMAND: './codex',
+    ULTRATHINK_GATEWAY_MAIN_PROVIDER: 'codex',
+    ULTRATHINK_GATEWAY_MAIN_UPSTREAM_MODEL: 'gpt-6.2-astra',
+    ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-6.2-astra',
+  } });
+  assert.equal(legacy.status, 0, legacy.stderr);
+  assert.match(await fsp.readFile(argsFile, 'utf8'), /launch with older pin/u);
+  const calls = (await fsp.readFile(log, 'utf8')).split('\n').map(line => line.split('|')[0]);
+  for (const command of ['codex:--version', 'codex:login status', 'codex:debug models --bundled']) {
+    assert.equal(calls.filter(call => call === command).length, 1, command);
+  }
+});
+
 test('DeepSeek preset selects V4.1 Flash, keeps agent defaults, and needs no Claude login', async (t) => {
   const root = await temporaryDirectory(t, 'workflow-deepseek-config-');
   const home = path.join(root, 'home');
@@ -429,6 +475,20 @@ test('WSL path detection distinguishes mounted Windows paths', function () {
   assert.equal(isWindowsMountedPath('/MNT/D/tools/codex.EXE'), true);
   assert.equal(isWindowsMountedPath('/home/example/.local/bin/codex'), false);
   assert.equal(isWindowsMountedPath('/mnt/wsl/shared/codex'), false);
+});
+
+test('WSL accepts npm Claude’s Linux ELF named claude.exe only on native storage', async t => {
+  const dir = await fsp.realpath(await temporaryDirectory(t, 'workflow-npm-linux-'));
+  const binary = path.join(dir, 'claude.exe');
+  const native = '35 25 8:1 / / rw - ext4 /dev/sda1 rw\n';
+  const mounted = native + `36 35 0:32 / ${dir} rw - drvfs C: rw\n`;
+  await fsp.writeFile(binary, Buffer.from('7f454c4602010100000000000000000003003e00', 'hex'));
+  assert.equal(isWindowsMountedPath(binary, native), false);
+  assert.equal(isWindowsMountedPath(binary, mounted), true);
+  await fsp.writeFile(binary, 'MZ');
+  assert.equal(isWindowsMountedPath(binary, native), true);
+  await fsp.unlink(binary);
+  assert.equal(isWindowsMountedPath(binary, native), true);
 });
 
 test(
@@ -894,6 +954,79 @@ test(
 );
 
 test(
+  'WSL launch, config, doctor and setup reject unsafe paths before any catalog, version or login probe',
+  { skip: process.platform !== 'linux' },
+  async function (t) {
+    for (const command of ['claude', 'codex']) {
+      const home = await temporaryDirectory(t, 'workflow-wsl-unsafe-probe-');
+      const bin = await installFakeNativeTools(home);
+      const log = path.join(home, 'native.log');
+      const executable = path.join(bin, command);
+      await fsp.rename(executable, `${executable}.exe`);
+      await fsp.symlink(`${executable}.exe`, executable);
+      const env = isolatedEnvironment(home, {
+        PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+        WSL_DISTRO_NAME: 'Ubuntu',
+        FAKE_NATIVE_ENV_FILE: log,
+      });
+      for (const args of [['run', 'must not launch'], ['config', '--json'], ['doctor', '--json'], ['setup', '--json']]) {
+        const result = runCli(args, { env });
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stdout + result.stderr, /Platform WSL/u);
+        assert.equal(fs.existsSync(log), false, `${args[0]} invoked a native tool with unsafe ${command}`);
+      }
+    }
+  }
+);
+
+test(
+  'WSL checks effective CLI homes and private temporary storage before catalog probes',
+  { skip: process.platform !== 'linux' },
+  async function (t) {
+    const home = await temporaryDirectory(t, 'workflow-wsl-private-roots-');
+    const bin = await installFakeNativeTools(home);
+    const log = path.join(home, 'native.log');
+    const windows = '/mnt/c/Users/example';
+    const link = path.join(home, 'windows');
+    await fsp.symlink(windows, link);
+    const base = isolatedEnvironment(home, {
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      WSL_DISTRO_NAME: 'Ubuntu', FAKE_NATIVE_ENV_FILE: log,
+      CLAUDE_CONFIG_DIR: '', TMPDIR: home, TMP: windows, TEMP: windows,
+    });
+    for (const [overrides, label] of [
+      [{ CLAUDE_CONFIG_DIR: path.join(link, 'claude') }, /Claude configuration/u],
+      [{ CODEX_HOME: 'windows/codex', ULTRATHINK_GATEWAY_CODEX_CWD: home }, /Codex home/u],
+      [{ TMPDIR: link }, /Temporary directory/u],
+      [{ TMPDIR: '' }, /Temporary directory/u],
+      [{ TMPDIR: '', TMP: '' }, /Temporary directory/u],
+    ]) {
+      const env = { ...base, ...overrides };
+      const result = runCli(['doctor', '--json'], { env });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stdout, label);
+    }
+    await fsp.symlink(windows, path.join(home, '.codex'));
+    await fsp.symlink(windows, path.join(home, '.claude'));
+    const denied = runCli(['config', '--agents', 'astra'], { env: base });
+    assert.equal(denied.status, 1);
+    assert.match(denied.stderr, /Codex home/u);
+    assert.match(denied.stderr, /Claude configuration/u);
+    assert.equal(fs.existsSync(path.join(home, '.claude-workflow.env')), false);
+    for (const option of ['--help', '--path']) {
+      assert.equal(runCli(['config', option], { env: base }).status, 0);
+    }
+    assert.equal(fs.existsSync(log), false);
+
+    // Explicit native overrides win over the unused defaults and lower-priority TMP/TEMP.
+    const repair = runCli(['config', '--agents', 'astra'], { env: {
+      ...base, CODEX_HOME: home, CLAUDE_CONFIG_DIR: home, FAKE_CATALOG_OFFLINE: '1',
+    } });
+    assert.equal(repair.status, 0, repair.stderr);
+  }
+);
+
+test(
   'Linux setup rejects WSL home paths on mounted Windows storage',
   { skip: process.platform !== 'linux' },
   async function (t) {
@@ -943,6 +1076,12 @@ test(
     );
     assert.match(output, /\[error\] Platform WSL/u);
     assert.match(output, /Working directory.*resolves to Windows or \/mnt storage/u);
+    const launch = runCli(['run', 'must not launch'], {
+      env: { ...env, ULTRATHINK_GATEWAY_CODEX_CWD: '/mnt/c/Users/example/codex' },
+    });
+    assert.equal(launch.status, 1);
+    assert.match(launch.stderr, /Codex working directory resolves to Windows or \/mnt storage/u);
+    assert.doesNotMatch(launch.stderr, /gateway ready/u);
   }
 );
 

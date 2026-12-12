@@ -220,6 +220,15 @@ export function isGatewayLoopbackHost(host) {
   return net.isIP(normalized) === 4 && normalized.startsWith('127.');
 }
 
+// This must stay free of CLI calls: the launcher validates WSL paths before
+// loadGatewayConfig can run Codex to discover the model catalog.
+export function codexLaunchPaths(env = process.env, cwd = process.cwd()) {
+  return {
+    command: firstDefinedString(env.ULTRATHINK_GATEWAY_CODEX_COMMAND, 'codex'),
+    cwd: path.resolve(cwd, expandHomePath(firstDefinedString(env.ULTRATHINK_GATEWAY_CODEX_CWD, '.'))),
+  };
+}
+
 export function loadGatewayConfig() {
   // A Kimi daemon publishes a short-lived local gateway credential to Claude.
   // Ignore that owned value if a parent shell still holds it after a route
@@ -248,10 +257,7 @@ export function loadGatewayConfig() {
     process.env.ULTRATHINK_GATEWAY_ANTHROPIC_API_KEY
   );
   const genericAnthropicApiKey = firstDefinedString(credentialEnv.ANTHROPIC_API_KEY);
-  const codexCommand = firstEnvString(['ULTRATHINK_GATEWAY_CODEX_COMMAND'], 'codex');
-  const codexCwd = path.resolve(
-    expandHomePath(firstEnvString(['ULTRATHINK_GATEWAY_CODEX_CWD'], process.cwd()))
-  );
+  const { command: codexCommand, cwd: codexCwd } = codexLaunchPaths();
   const codexModel = codexProfileValue('model', DEFAULT_CODEX_MODEL);
   const codexReasoningEffort = codexProfileValue('reasoningEffort', 'max');
   const codexContextProfile = normalizeCodexContextProfile(

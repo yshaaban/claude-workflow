@@ -123,11 +123,16 @@ function sendBatch(values) {
 }
 const threadId = 'thread-protocol';
 const turnId = 'turn-protocol';
+let initCount = 0;
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', function onLine(line) {
   const message = JSON.parse(line);
   if (message.method === 'initialize') {
     log({ event: 'initialize', message });
+    if (++initCount === 1) {
+      send({ id: message.id, error: { code: -32001, message: 'Not admitted' } });
+      return;
+    }
     send({ id: message.id, result: { userAgent: 'codex_cli_rs/0.150.1' } });
     return;
   }
@@ -156,6 +161,13 @@ rl.on('line', function onLine(line) {
   if (message.id === 700) {
     log({ event: 'unknown_response', message });
     sendBatch([
+      { method: 'future/notice', params: { threadId, turnId } },
+      { method: 'item/agentMessage/delta', params: {
+        threadId: 'stale', turnId, itemId: 'sync-final', delta: 'WRONG_THREAD'
+      } },
+      { method: 'turn/completed', params: {
+        threadId: 'stale', turn: { id: turnId, status: 'completed' }
+      } },
       { method: 'model/rerouted', params: {
         threadId, turnId, fromModel: 'gpt-5.6-sol', toModel: 'gpt-5.6-luna', reason: 'safety'
       } },
@@ -599,7 +611,13 @@ test('Codex app-server protocol handshake and notifications are handled canonica
     });
 
     const entries = await readJsonLines(logPath);
+    const attempts = entries.filter(entry => entry.event === 'initialize');
+    assert.equal(attempts.length, 2);
+    assert.notEqual(attempts[0].message.id, attempts[1].message.id);
+    assert.equal(entries.filter(entry => entry.event === 'initialized').length, 1);
     const initialize = entries.find((entry) => entry.event === 'initialize').message;
+    assert.equal(initialize.params.clientInfo.version,
+      JSON.parse(await fs.readFile(new URL('../package.json', import.meta.url), 'utf8')).version);
     assert.deepEqual(initialize.params.capabilities, {
       experimentalApi: true,
       requestAttestation: false,
@@ -628,6 +646,97 @@ test('Codex app-server protocol handshake and notifications are handled canonica
   } finally {
     await manager.close();
     await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('malformed RPC replies stop startup before a later frame can launch a thread', async (t) => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-bad-rpc-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const command = path.join(cwd, 'fake-codex');
+  const log = path.join(cwd, 'events.jsonl');
+  for (const frame of [
+    'null', '[]', '{ id }', '{ id, error: null }',
+    '{ method: "item/tool/call", params: {} }',
+    '{ id, error: { message: "private" }, result: {} }',
+    '{ id, method: "item/tool/call", result: {} }',
+    '{ id: 9007199254740993, method: "item/tool/call" }',
+  ]) {
+    await makeExecutable(command, `#!/usr/bin/env node
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (method !== 'initialize') {
+    require('node:fs').appendFileSync(${JSON.stringify(log)}, JSON.stringify(method) + '\\n');
+    process.exit(1);
+  }
+  process.stdout.write(JSON.stringify(${frame}) + '\\n' + JSON.stringify({id, result:{}}) + '\\n');
+});`);
+    const manager = new CodexSessionManager(managerConfig(command, cwd));
+    try {
+      await assert.rejects(manager.processRequest(request('invalid'), body('Do not start'), route()),
+        { status: 502, message: 'Codex app-server returned an invalid RPC message' }, frame);
+    } finally {
+      await manager.close();
+    }
+  }
+  assert.deepEqual(await readJsonLines(log), []);
+});
+
+test('a bad frame batched with turn/start cannot strand the waiting caller', { timeout: 5000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-batch-close-'));
+  const command = path.join(cwd, 'fake-codex');
+  await makeExecutable(command, `#!/usr/bin/env node
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const result = method === 'thread/start' ? { thread: { id: 'thread' } }
+    : method === 'turn/start' ? { turn: { id: 'turn' } } : {};
+  process.stdout.write(JSON.stringify({id, result}) + '\\n' + (method === 'turn/start' ? 'null\\n' : ''));
+});`);
+  const manager = new CodexSessionManager(managerConfig(command, cwd));
+  t.after(async () => {
+    await manager.close();
+    await fs.rm(cwd, { recursive: true, force: true });
+  });
+  await assert.rejects(manager.processRequest(request('batch-close'), body('Hello'), route()),
+    { status: 502, message: 'Codex app-server returned an invalid RPC message' });
+});
+
+test('Codex server request IDs can be reused only after a reply', { timeout: 5000 }, async t => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-rpc-collision-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  for (const concurrent of [true, false]) {
+    const command = path.join(cwd, 'fake-' + concurrent);
+    await makeExecutable(command, `#!/usr/bin/env node
+const send = (...frames) => process.stdout.write(frames.map(f => JSON.stringify(f) + '\\n').join(''));
+const call = callId => ({ id: 4, method: 'item/tool/call', params: {
+  threadId: 'thread', turnId: 'turn', callId, tool: 'ext_tool_001', arguments: {}
+} });
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, result } = JSON.parse(line);
+  if (method === 'initialize') send({ id, result: {} });
+  if (method === 'thread/start') send({ id, result: { thread: { id: 'thread' } } });
+  if (method === 'turn/start') send({ id, result: { turn: { id: 'turn' } } },
+    call('first'), ...(${concurrent} ? [call('second')] : []));
+  if (!method && result) send(call('second'));
+});`);
+    const manager = new CodexSessionManager(managerConfig(command, cwd));
+    const first = { ...body('Run'), tools: [{ name: 'lookup', input_schema: { type: 'object' } }] };
+    const processBody = payload => manager.processRequest(request('rpc-ids'), payload, route());
+    try {
+      if (concurrent) {
+        await assert.rejects(processBody(first), { status: 502, message: /duplicate outstanding RPC/u });
+        continue;
+      }
+      const result = await processBody(first);
+      assert.equal(result.toolCall.id, 'first');
+      const next = await processBody({ ...first, messages: [...first.messages,
+        { role: 'assistant', content: [{ type: 'tool_use', ...result.toolCall }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'first', content: 'ok' }] },
+      ] });
+      assert.equal(next.toolCall.id, 'second');
+    } finally {
+      await manager.close();
+    }
   }
 });
 

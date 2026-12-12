@@ -524,6 +524,54 @@ test('Fable 5.1 forced-tool errors and refusals stay upstream decisions without 
   assert.equal(captured.length, choices.length * endpoints.length + 1);
 });
 
+test('native errors keep exact bytes and retry hints for Messages and count_tokens', async (t) => {
+  const cases = [
+    { type: 'text/plain; charset=utf-8', body: 'unsupported beta: future-beta-λ\n', retry: new Date(Date.now() + 120_000).toUTCString() },
+    { type: 'application/json', body: '{ "error": { "message": "bad signature" } }\n', retry: new Date(0).toUTCString(), seconds: '0' },
+    { type: 'text/plain', body: '', retry: '7', seconds: '7' },
+    { type: 'text/html', body: '<p>bad gateway</p>', retry: '1.5', seconds: undefined, safeType: 'text/plain; charset=utf-8' },
+  ];
+  const upstream = http.createServer(async (req, res) => {
+    const { metadata } = JSON.parse((await readBody(req)).toString('utf8'));
+    const sample = cases[metadata.index];
+    res.writeHead(429, {
+      'content-type': sample.type,
+      'retry-after': sample.retry,
+      'anthropic-ratelimit-unified-status': 'rejected',
+      'x-should-retry': 'false',
+      'set-cookie': 'not-for-the-client',
+    });
+    res.end(sample.body);
+  });
+  const address = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const gateway = await startGateway(`http://127.0.0.1:${address.port}/`);
+  t.after(() => gateway.runtime.close());
+  for (const [index, sample] of cases.entries()) {
+    for (const [path, fields] of [['', { stream: false }], ['', { stream: true }], ['/count_tokens', {}]]) {
+      const before = Date.now();
+      const response = await rawPost(gateway.url + '/v1/messages' + path, gatewayHeaders(), JSON.stringify({
+        model: TEST_MODEL, messages: [{ role: 'user', content: 'hi' }], ...fields, metadata: { index },
+      }));
+      assert.equal(response.status, 429);
+      assert.equal(response.body, sample.body);
+      assert.equal(response.headers['content-type'], sample.safeType || sample.type);
+      assert.equal(response.headers['anthropic-ratelimit-unified-status'], 'rejected');
+      assert.equal(response.headers['x-should-retry'], 'false');
+      assert.equal(response.headers['set-cookie'], undefined);
+      const seconds = response.headers['retry-after'];
+      if ('seconds' in sample) {
+        assert.equal(seconds, sample.seconds);
+      } else {
+        assert.match(seconds, /^\d+$/u);
+        const deadline = Date.parse(sample.retry);
+        assert.ok(Number(seconds) >= Math.ceil((deadline - Date.now()) / 1000));
+        assert.ok(Number(seconds) <= Math.ceil((deadline - before) / 1000));
+      }
+    }
+  }
+});
+
 test('credentialed upstream redirects fail closed without replaying the Kimi key', async function (t) {
   let redirectedRequest = null;
   const redirectTarget = http.createServer(async function captureRedirect(request, response) {
@@ -912,7 +960,51 @@ test('a terminal Codex failure after tool delivery forbids automatic HTTP retry'
     }));
     assert.equal(response.status, 429);
     assert.equal(response.headers['x-should-retry'], 'false');
+    assert.match(response.headers['content-type'], /^application\/json/u);
     assert.equal(JSON.parse(response.body).error.type, 'rate_limit_error');
+  }
+});
+
+test('generated streams keep Claude alive during quiet Codex and Chat turns', async (t) => {
+  const upstream = http.createServer(async (req, res) => {
+    await readBody(req);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(': upstream comment\n\ndata: {"choices":[{"delta":{"content":"hel');
+    setTimeout(() => res.end('lo"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), 80);
+  });
+  const upstreamAddress = await listen(upstream);
+  t.after(() => closeServer(upstream));
+  const config = loadGatewayConfig();
+  config.sharedSecret = GATEWAY_SECRET;
+  config.sseKeepaliveIntervalMs = 5;
+  config.anthropicPassthroughModels = [];
+  config.openai = { apiKey: UPSTREAM_SECRET, baseUrl: `http://127.0.0.1:${upstreamAddress.port}/` };
+  config.routeMap = {
+    runner: { provider: 'codex', model: 'gpt-6.3-astra' },
+    chat: { provider: 'openai', model: 'test-chat' },
+  };
+  const server = http.createServer(createGatewayApp(config, {
+    async streamRequest(req, body, route, emit) {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      await emit({ type: 'text_delta', text: 'hello' });
+      await emit({ type: 'boundary', outcome: { type: 'final', usage: {} } });
+    },
+  }));
+  const address = await listen(server);
+  t.after(() => closeServer(server));
+  for (const model of ['runner', 'chat']) {
+    const response = await rawPost(`http://127.0.0.1:${address.port}/v1/messages`, gatewayHeaders(), JSON.stringify({
+      model, stream: true, max_tokens: 10, messages: [{ role: 'user', content: 'hi' }],
+    }));
+    assert.equal(response.status, 200, response.body);
+    const events = response.body.trim().split('\n\n').map((frame) => JSON.parse(frame.split('data: ')[1]));
+    assert.equal(events[0].type, 'ping', model);
+    assert.equal(events.at(-1).type, 'message_stop', model);
+    assert.deepEqual(events.filter((event) => event.type !== 'ping').map((event) => event.type), [
+      'message_start', 'content_block_start', 'content_block_delta', 'content_block_stop',
+      'message_delta', 'message_stop',
+    ]);
+    assert.equal(events.find((event) => event.type === 'content_block_delta').delta.text, 'hello');
   }
 });
 

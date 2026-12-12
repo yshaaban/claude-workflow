@@ -10,6 +10,10 @@ described in [SECURITY.md](SECURITY.md), not in an issue.
 
 ## Supported environment
 
+This project tests the combinations below. [Anthropic does not support routing
+Claude Code to non-Claude models](https://code.claude.com/docs/en/llm-gateway).
+Report cross-provider issues to Claude Workflow.
+
 - Node.js 22 or newer recommended. Node 20 supports the gateway with a native
   Claude Code installation; the Claude Code npm package requires Node 22.
 - Claude Code 2.1.325 or newer.
@@ -38,10 +42,10 @@ default `gpt-6.3-astra` route is absent, update Codex and rerun
 workspace, for example `claude-workflow config --agents gpt-6.2-astra --effort medium`.
 The interactive Codex `/model` picker shows available choices.
 
-Setup and doctor check both the configured Codex main (when selected) and
+Launch, setup and doctor check both the configured Codex main (when selected) and
 the runner. They distinguish a model missing from the catalogs from a catalog
 they could not read. You can still save or repair configuration offline.
-Neither check sends a model request or verifies hosted entitlement.
+These checks don't send prompts or verify hosted entitlement.
 
 For GPT-6.2 and GPT-6.3 runners, select Astra. If a saved Sol runner pin prevents startup,
 run `claude-workflow config --agents astra --effort low` or choose `medium`.

@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
 
 import { environmentWithoutGatewayAndAnthropicCredentials } from '../utils/child-env.js';
-import { MINIMUM_CODEX_VERSION, versionAtLeast } from '../utils/cli-versions.js';
+import { MINIMUM_CODEX_VERSION, PACKAGE_VERSION, versionAtLeast } from '../utils/cli-versions.js';
 import {
   codexImageUrl, toolResultContentError, estimateCodexRequestTokens, referenceText,
   rejectCodexDocumentAttachment, renderCodexImage, turnImages,
@@ -105,6 +106,7 @@ const CODEX_CONTEXT_WINDOW_DRIFT_PATTERN =
 const READ_TOOL_NAME = 'Read';
 const STRUCTURED_OUTPUT_TOOL_NAME = 'StructuredOutput';
 const CLAUDE_TOOL_NAME_GUIDANCE_HEADER = 'Claude Code tool name:';
+const TOOL_ERROR_PREFIX = 'Tool error: ';
 const READ_GUIDANCE_HEADER = 'Codex Read guidance:';
 const LARGE_OUTPUT_GUIDANCE_HEADER = 'Codex large-output guidance:';
 const LARGE_OUTPUT_TOOL_NAMES = new Set(['Bash', 'Grep']);
@@ -588,12 +590,47 @@ function effectiveToolSchemaSignature(requestBody) {
   return toolSchemaSignature(effectiveCodexTools(requestBody));
 }
 
+function preservesPendingTools(registeredTools, requestBody) {
+  // A result-only request may omit the catalog. An explicit selection (even
+  // none) is authoritative. Codex cannot unregister tools on a running turn.
+  if (requestBody.tools === undefined && requestBody.tool_choice?.type !== 'none') return true;
+  const tools = effectiveCodexTools(requestBody);
+  const byName = new Map(tools.map(tool => [tool?.name, tool]));
+  if (byName.size !== tools.length) return false;
+  // Claude can refresh descriptions, reorder the list or discover new tools.
+  // Every tool already callable on this thread must keep its input contract.
+  return registeredTools.every(tool => {
+    const current = byName.get(tool.name);
+    return current && isDeepStrictEqual(
+      tool.input_schema ?? defaultToolInputSchema(),
+      current.input_schema ?? defaultToolInputSchema()
+    );
+  });
+}
+
 function originalToolName(registry, internalName) {
   return registry.byInternalName.get(internalName)?.originalName || internalName;
 }
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Codex stdio uses one untagged JSON-RPC envelope per line. A missing result
+// is not a successful null result. Do not echo the payload in an error.
+function validRpcMessage(message) {
+  if (!isPlainObject(message)) return false;
+  const hasId = Object.hasOwn(message, 'id');
+  if (hasId && typeof message.id !== 'string' && !Number.isSafeInteger(message.id)) return false;
+  const result = Object.hasOwn(message, 'result');
+  const error = Object.hasOwn(message, 'error');
+  if (Object.hasOwn(message, 'method')) {
+    if (!hasId && message.method === CODEX_DYNAMIC_TOOL_CALL_METHOD) return false;
+    return typeof message.method === 'string' && message.method.length > 0 && !result && !error;
+  }
+  return hasId && result !== error && (result || (
+    Number.isSafeInteger(message.error?.code) && typeof message.error?.message === 'string'
+  ));
 }
 
 function readFilePathFromArgs(args) {
@@ -1327,7 +1364,24 @@ function limitCodexReadToolResultText(text, maxBytes, options = {}) {
   };
 }
 
+// Codex tracks success:false locally but serializes only the output body
+// to the model. Reserve space before truncation so even a long error keeps
+// its status, and count the label against both transport limits.
+function toolErrorText(text, maxBytes) {
+  const prefix = maxBytes < TOOL_ERROR_PREFIX.length ? 'Error: ' : TOOL_ERROR_PREFIX;
+  return utf8PrefixByByteBudget(prefix + text, maxBytes);
+}
+
 function limitCodexToolResultText(text, maxBytes, options = {}) {
+  if (options.isError) {
+    const prefix = toolErrorText('', maxBytes);
+    const result = limitToolResultBody(text, maxBytes - byteLength(prefix), options);
+    return { ...result, text: prefix + result.text, truncated: result.truncated || prefix !== TOOL_ERROR_PREFIX };
+  }
+  return limitToolResultBody(text, maxBytes, options);
+}
+
+function limitToolResultBody(text, maxBytes, options) {
   if (isReadToolName(options.toolName)) {
     return limitCodexReadToolResultText(text, maxBytes, options);
   }
@@ -1407,21 +1461,21 @@ function codexDynamicToolsOnlyConfigOverrides(discoveredConfig = null) {
     overrides[`features.${feature}`] = false;
   }
 
-  const mcpServers = {};
-  const plugins = {};
-  for (const layer of discoveredConfig?.layers || []) {
-    for (const name of Object.keys(layer?.config?.mcp_servers || {})) {
-      mcpServers[name] = { enabled: false };
-    }
-    for (const name of Object.keys(layer?.config?.plugins || {})) {
-      plugins[name] = { enabled: false };
-    }
+  // We requested includeLayers. Missing layers are not evidence that no
+  // MCP servers or plugins are configured. Never start a partially isolated thread.
+  const layers = discoveredConfig?.layers;
+  const tables = ['mcp_servers', 'plugins'];
+  if (!Array.isArray(layers) || layers.some(layer => !isPlainObject(layer?.config) ||
+      tables.some(key => Object.hasOwn(layer.config, key) && !isPlainObject(layer.config[key])))) {
+    throw new GatewayError(502, 'api_error',
+      'cannot isolate Codex tools: config/read did not return valid configuration layers');
   }
-  if (Object.keys(mcpServers).length > 0) {
-    overrides.mcp_servers = mcpServers;
-  }
-  if (Object.keys(plugins).length > 0) {
-    overrides.plugins = plugins;
+  for (const key of tables) {
+    const disabled = Object.create(null);
+    for (const { config } of layers) {
+      for (const name of Object.keys(config[key] ?? {})) disabled[name] = { enabled: false };
+    }
+    if (Object.keys(disabled).length) overrides[key] = disabled;
   }
 
   return overrides;
@@ -1703,13 +1757,13 @@ function renderTranscriptBlock(block, options = {}) {
     };
     const unsupported = toolResultContentError(block.content);
     if (unsupported) {
-      const notice = utf8PrefixByByteBudget(unsupported, budget);
+      const notice = toolErrorText(unsupported, budget);
       account(byteLength(notice));
       return `[tool_result ${block.tool_use_id || ''} error]\n${notice}`;
     }
     const hasImage = hasImageResult(block.content);
     if (hasImage && Number.isFinite(budget)) {
-      const bytes = imageResultBytes(imageResultItems(block.content));
+      const bytes = imageResultBytes(imageResultItems(block.content, block.is_error));
       if (bytes > budget) {
         const failure = imageBudgetFailure(budget);
         account(byteLength(failure));
@@ -1737,8 +1791,10 @@ function renderTranscriptBlock(block, options = {}) {
           ? '[Read omitted]'.slice(0, chars)
           : header + pageAt(Math.min(maxBytes, chars - header.length)).text);
       }
-    } else if (!hasImage && Number.isFinite(budget)) {
-      text = limitCodexToolResultText(text, budget).text;
+    } else if (hasImage && block.is_error === true) {
+      text = TOOL_ERROR_PREFIX + text;
+    } else if (!hasImage && (Number.isFinite(budget) || block.is_error === true)) {
+      text = limitCodexToolResultText(text, budget, { isError: block.is_error === true }).text;
     }
     if (!hasImage) account(byteLength(text));
     return header + text;
@@ -2353,13 +2409,14 @@ function hasImageResult(content) {
   return Array.isArray(content) && content.some((block) => block?.type === 'image');
 }
 
-function imageResultItems(content) {
-  return content.map((part) => {
+function imageResultItems(content, isError) {
+  const items = content.map((part) => {
     if (part?.type === 'image') return { type: 'inputImage', imageUrl: codexImageUrl(part) };
     if (part?.type === 'text') return { type: 'inputText', text: part.text || '' };
     if (part?.type === 'tool_reference') return { type: 'inputText', text: referenceText(part) };
     throw new GatewayError(400, 'invalid_request_error', `unsupported tool_result content block type: ${String(part?.type)}`);
   });
+  return isError === true ? [{ type: 'inputText', text: TOOL_ERROR_PREFIX }, ...items] : items;
 }
 
 function imageResultBytes(items) {
@@ -2367,7 +2424,7 @@ function imageResultBytes(items) {
 }
 
 function imageBudgetFailure(maxBytes) {
-  return utf8PrefixByByteBudget('Image omitted: Codex tool-result byte limit exceeded. Retry with a smaller image or return text.', maxBytes);
+  return toolErrorText('Image omitted: Codex tool-result byte limit exceeded. Retry with a smaller image or return text.', maxBytes);
 }
 
 function toolResultPayloadFromRequest(requestBody, callId) {
@@ -2394,7 +2451,7 @@ function toolResultPayloadFromRequest(requestBody, callId) {
     if (unsupported) return { text: unsupported, isError: true, unsupported: true, messageIndex };
     return {
       text: renderToolResultContent(block.content),
-      ...(hasImageResult(block.content) ? { contentItems: imageResultItems(block.content) } : {}),
+      ...(hasImageResult(block.content) ? { contentItems: imageResultItems(block.content, block.is_error) } : {}),
       isError: block.is_error === true,
       messageIndex,
     };
@@ -2418,11 +2475,11 @@ function extractToolResultPayload(requestBody, pendingToolCall) {
 
 function prepareCodexToolResultPayload(rawToolResult, pendingToolCall, maxBytes) {
   if (rawToolResult.unsupported) {
-    const text = utf8PrefixByByteBudget(rawToolResult.text, maxBytes);
+    const text = toolErrorText(rawToolResult.text, maxBytes);
     return {
       rawToolResult,
       readFeedback: { text, feedback: { readTool: isReadToolName(pendingToolCall?.tool), guidanceAppended: false } },
-      limitedToolResult: { text, truncated: text !== rawToolResult.text },
+      limitedToolResult: { text, truncated: text !== TOOL_ERROR_PREFIX + rawToolResult.text },
     };
   }
   if (rawToolResult.contentItems) {
@@ -2639,12 +2696,14 @@ class CodexAppServerConnection extends EventEmitter {
     this.buffer = '';
     this.nextRequestId = 1;
     this.pendingRequests = new Map();
+    this.pendingServerRequestIds = new Set();
     this.inboundMessages = [];
     this.pendingInboundEvents = [];
     this.drainingInboundMessages = false;
     this.initialized = false;
     this.dynamicToolsOnlyConfigOverrides = null;
     this.closed = false;
+    this.terminalError = null;
     this.closing = false;
     this.rpcTimeoutMs = Math.max(
       5_000,
@@ -2690,11 +2749,11 @@ class CodexAppServerConnection extends EventEmitter {
     this.child.on('error', this.handleExit.bind(this));
     this.child.on('close', this.handleClose.bind(this));
 
-    const initializeResult = await this.rawRequest('initialize', {
+    const initializeResult = await this.requestWithBackoff('initialize', {
       clientInfo: {
         name: 'claude_workflow_gateway',
         title: 'Claude Workflow Gateway',
-        version: '0.1.0',
+        version: PACKAGE_VERSION,
       },
       capabilities: {
         experimentalApi: true,
@@ -2708,7 +2767,7 @@ class CodexAppServerConnection extends EventEmitter {
     this.initialized = true;
     assertDynamicToolsOnlyCodexCompatibility(this.config, initializeResult);
     if (this.config?.codex?.dynamicToolsOnly === true) {
-      const discoveredConfig = await this.rawRequest('config/read', {
+      const discoveredConfig = await this.requestWithBackoff('config/read', {
         cwd: this.config.codex.cwd,
         includeLayers: true,
       });
@@ -2719,6 +2778,7 @@ class CodexAppServerConnection extends EventEmitter {
   }
 
   handleStdout(chunk) {
+    if (this.closed) return;
     this.buffer += chunk;
 
     let newlineIndex = this.buffer.indexOf('\n');
@@ -2738,7 +2798,7 @@ class CodexAppServerConnection extends EventEmitter {
         this.handleExit(
           new GatewayError(502, 'api_error', 'Codex app-server returned invalid JSON')
         );
-        continue;
+        return;
       }
 
       this.inboundMessages.push(message);
@@ -2752,7 +2812,7 @@ class CodexAppServerConnection extends EventEmitter {
     }
     this.drainingInboundMessages = true;
     try {
-      while (this.inboundMessages.length > 0) {
+      while (!this.closed && this.inboundMessages.length > 0) {
         const message = this.inboundMessages.shift();
         try {
           this.handleMessage(message);
@@ -2766,7 +2826,9 @@ class CodexAppServerConnection extends EventEmitter {
       }
     } finally {
       this.drainingInboundMessages = false;
-      if (this.inboundMessages.length > 0) {
+      if (this.closed) {
+        this.inboundMessages.length = 0;
+      } else if (this.inboundMessages.length > 0) {
         void this.drainInboundMessages();
       }
     }
@@ -2805,6 +2867,7 @@ class CodexAppServerConnection extends EventEmitter {
           );
 
     this.closed = true;
+    this.terminalError = failure;
     for (const requestId of this.pendingRequests.keys()) {
       this.rejectPendingRequest(requestId, failure);
     }
@@ -2835,8 +2898,11 @@ class CodexAppServerConnection extends EventEmitter {
   }
 
   handleMessage(message) {
-    if (message.id !== undefined && message.method === undefined && message.error === undefined) {
-      this.resolvePendingRequest(message.id, message.result ?? null);
+    if (!validRpcMessage(message)) {
+      throw new GatewayError(502, 'api_error', 'Codex app-server returned an invalid RPC message');
+    }
+    if (Object.hasOwn(message, 'result')) {
+      this.resolvePendingRequest(message.id, message.result);
       return;
     }
 
@@ -2846,7 +2912,13 @@ class CodexAppServerConnection extends EventEmitter {
     }
 
     if (message.method && message.id !== undefined) {
+      // The two RPC directions have independent ID spaces. A second request
+      // on a live server ID cannot be rejected without replying to the first.
+      if (this.pendingServerRequestIds.has(message.id)) {
+        throw new GatewayError(502, 'api_error', 'Codex app-server sent a duplicate outstanding RPC id');
+      }
       if (message.method === CODEX_DYNAMIC_TOOL_CALL_METHOD) {
+        this.pendingServerRequestIds.add(message.id);
         this.dispatchInboundEvent('server-request', message);
       } else {
         this.send({
@@ -2882,6 +2954,12 @@ class CodexAppServerConnection extends EventEmitter {
   }
 
   subscribeToTurn(onNotification, onServerRequest, onError) {
+    // The same stdout batch can acknowledge turn/start and then fail before
+    // its awaiting caller installs these listeners. Never wait on a dead pipe.
+    if (this.closed) {
+      onError(this.terminalError ?? new GatewayError(502, 'api_error', 'Codex app-server was closed'));
+      return;
+    }
     this.on('notification', onNotification);
     this.on('server-request', onServerRequest);
     this.on('error', onError);
@@ -2911,6 +2989,7 @@ class CodexAppServerConnection extends EventEmitter {
           this.handleStdinError(error);
         }
       });
+      if (message.method === undefined) this.pendingServerRequestIds.delete(message.id);
     } catch (error) {
       this.handleStdinError(error);
       throw error;
@@ -2919,6 +2998,12 @@ class CodexAppServerConnection extends EventEmitter {
 
   async request(method, params) {
     await this.readyPromise;
+    return this.requestWithBackoff(method, params);
+  }
+
+  // An explicit admission rejection means the server did not execute the
+  // request. Do not replay RPCs after timeouts or transport failures.
+  async requestWithBackoff(method, params) {
     let lastError = null;
     for (let attempt = 0; attempt <= CODEX_OVERLOAD_RETRY_DELAYS_MS.length; attempt += 1) {
       try {
@@ -3364,14 +3449,21 @@ class CodexGatewaySession {
     }
 
     const params = message.params;
+    if (params.threadId !== undefined && params.threadId !== this.threadId) {
+      this.connection.send({ id: message.id, error: { code: -32602, message: 'Tool call belongs to another thread' } });
+      return true;
+    }
     if (this.pendingToolCall?.ended) {
       this.connection.send({ id: message.id, error: { code: -32000, message: 'Codex turn already ended' } });
       return true;
     }
-    if (!this.toolRegistry.byInternalName.has(params.tool) || typeof params.callId !== 'string' || !params.callId) {
+    // Claude registers only unnamespaced tools with object inputs. Never
+    // turn a malformed call into a real invocation with default arguments.
+    if (params.namespace != null || !this.toolRegistry.byInternalName.has(params.tool) ||
+        typeof params.callId !== 'string' || !params.callId.trim() || !isPlainObject(params.arguments)) {
       this.connection.send({
         id: message.id,
-        error: { code: -32602, message: 'Unregistered dynamic tool or missing call id' },
+        error: { code: -32602, message: 'Unregistered dynamic tool, invalid call id or non-object arguments' },
       });
       return true;
     }
@@ -3423,6 +3515,7 @@ class CodexGatewaySession {
   captureInterBoundaryEvents(turnId, usageBaseline, tracer = null) {
     this.stopInterBoundaryCapture();
     const notification = (message) => {
+      if (message.params?.threadId !== undefined && message.params.threadId !== this.threadId) return;
       const notice = matchingTurnNotice(message, turnId);
       if (notice && !notice.willRetry) {
         const pending = this.pendingToolCall;
@@ -3581,8 +3674,8 @@ class CodexGatewaySession {
     };
     const result = await this.connection.request('thread/start', threadStartParams);
 
-    this.threadId = result.thread?.id || null;
-    if (!this.threadId) {
+    this.threadId = result?.thread?.id;
+    if (typeof this.threadId !== 'string' || !this.threadId.trim()) {
       throw new GatewayError(502, 'api_error', 'Codex app-server did not return a thread id');
     }
     this.actualModel = result.model || this.route.upstreamModel;
@@ -3648,8 +3741,8 @@ class CodexGatewaySession {
       ...(outputSchema === null ? {} : { outputSchema }),
     });
 
-    const turnId = result.turn?.id || null;
-    if (!turnId) {
+    const turnId = result?.turn?.id;
+    if (typeof turnId !== 'string' || !turnId.trim()) {
       throw new GatewayError(502, 'api_error', 'Codex app-server did not return a turn id');
     }
 
@@ -3666,6 +3759,13 @@ class CodexGatewaySession {
     const steer = pendingUserSteer(latestUserContentBlocks(requestBody), pending.callId);
     if (pending.steering) {
       throw new GatewayError(409, 'invalid_request_error', 'A continuation for this tool result is already being applied.');
+    }
+    if (!preservesPendingTools(this.effectiveTools, requestBody)) {
+      pending.ended = true;
+      this.queuedToolCalls.length = 0;
+      const error = new GatewayError(400, 'invalid_request_error',
+        'Cannot withdraw tools or change their input schemas during a pending Codex turn.');
+      throw this.fenceFailedToolTurn(error, requestFingerprint(requestBody));
     }
 
     const toolResultMaxBytes = codexToolResultMaxBytes(this.config);
@@ -4056,6 +4156,7 @@ class CodexGatewaySession {
     };
 
     const onNotification = (message) => {
+      if (message.params?.threadId !== undefined && message.params.threadId !== this.threadId) return;
       if (
         message.method === 'model/rerouted' &&
         message.params?.threadId === this.threadId &&
@@ -4099,6 +4200,11 @@ class CodexGatewaySession {
           failBoundary(codexTurnGatewayError(
             notice.error, `Codex turn ended with status ${String(notice.status)}`
           ));
+        } else if (this.pendingToolCall) {
+          // item/tool/call and turn/completed can arrive in a single stdout
+          // batch, before the next-tick delivery of tool_use to Claude.
+          failBoundary(new GatewayError(502, 'api_error',
+            'Codex completed a turn before its pending tool call could be delivered to Claude.'));
         } else {
           completeBoundary({ type: 'final', text: refreshSelectedAgentText() });
         }
@@ -4231,7 +4337,7 @@ class CodexGatewaySession {
       const originalName = originalToolName(this.toolRegistry, params.tool);
       const sanitizedToolCall = sanitizeCodexToolCallArguments(
         originalName,
-        params.arguments || {},
+        params.arguments,
         params.callId || null
       );
       if (sanitizedToolCall.readSanitization?.changed) {
