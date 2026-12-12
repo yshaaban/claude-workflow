@@ -1421,6 +1421,7 @@ async function testPendingToolContract() {
     ];
     for (const [scenario, change] of Object.entries({
       before_delivery: null,
+      instructions: { system: 'Do not run any more shell commands.' },
       empty: { tools: [] },
       none: { tools: undefined, tool_choice: { type: 'none' } },
       narrowed: { tool_choice: { type: 'tool', name: 'Read' } },

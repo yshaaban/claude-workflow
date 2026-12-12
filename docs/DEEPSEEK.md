@@ -6,18 +6,25 @@ configured Codex model. Selecting DeepSeek does not change the agent route.
 
 ## Setup
 
-Add your key to `~/.claude-workflow.env` using a text editor:
+Select the preset first. This creates the private configuration file if
+it doesn't exist. Open it in your editor:
+
+```bash
+codex login
+claude-workflow config --main deepseek
+${EDITOR:-vi} ~/.claude-workflow.env
+```
+
+Add your key to the file:
 
 ```dotenv
 DEEPSEEK_API_KEY=your_deepseek_api_key
 ```
 
-Protect the file, select the model, and check the configuration:
+Save the file, check its permissions and verify the configuration:
 
 ```bash
 chmod 600 ~/.claude-workflow.env
-codex login
-claude-workflow config --main deepseek
 claude-workflow setup
 claude-workflow
 ```

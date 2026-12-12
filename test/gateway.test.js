@@ -116,7 +116,7 @@ async function makeCodexLoginStatusCommand(filePath, statusText = 'Logged in', e
     '#!/bin/bash\n' +
       'if [ "$1" = "--version" ]; then echo "codex-cli 0.177.3"; exit 0; fi\n' +
       'if [ "$1 $2" = "debug models" ]; then\n' +
-      '  echo \'{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-5.6-sol"},{"slug":"gpt-custom"}]}\'\n' +
+      '  echo \'{"models":[{"slug":"gpt-6.3-astra","context_window":272000,"max_context_window":872000},{"slug":"gpt-5.6-sol","context_window":272000,"max_context_window":872000},{"slug":"gpt-custom","context_window":272000}]}\'\n' +
       '  exit 0\n' +
       'fi\n' +
       'if [ "$1" = "login" ] && [ "$2" = "status" ]; then\n' +
@@ -4777,10 +4777,12 @@ await runTest('Codex sessions recycle when Claude rewinds or compacts the transc
         '    const turnId = `turn-${process.pid}-${turnCount}`;\n' +
         '    fs.appendFileSync(process.env.ULTRATHINK_TEST_CODEX_TURN_LOG, `${JSON.stringify({ pid: process.pid, input: message.params.input[0].text })}\\n`, "utf8");\n' +
         '    send({ id: message.id, result: { turn: { id: turnId } } });\n' +
+        '    const changed = message.params.input[0].text.includes("contradict the delta");\n' +
+        '    if (changed) send({ method: "item/agentMessage/delta", params: { turnId, itemId: `message-${turnId}`, delta: "PARTIAL" } });\n' +
         '    setTimeout(function completeTurn() {\n' +
         '      send({ method: "item/completed", params: { turnId, item: { type: "agentMessage", id: `message-${turnId}`, text: `R${turnCount}` } } });\n' +
         '      send({ method: "turn/completed", params: { turn: { id: turnId, status: "completed" } } });\n' +
-        '    }, 10);\n' +
+        '    }, changed ? 100 : 10);\n' +
         '  }\n' +
         '});\n'
     );
@@ -4847,13 +4849,22 @@ await runTest('Codex sessions recycle when Claude rewinds or compacts the transc
         route
       );
 
+      const extended = [
+        { role: 'user', content: 'Compacted summary of the authoritative history.' },
+        { role: 'user', content: 'D after compaction' },
+        { role: 'assistant', content: 'R1' },
+        { role: 'user', content: 'Do not edit files.' },
+        { role: 'assistant', content: 'Understood.' },
+        { role: 'user', content: 'Continue' },
+      ];
+      await manager.processRequest(req, { model: CODEX_REQUEST_MODEL, messages: extended, tools: [] }, route);
       const turns = (await fs.readFile(turnLogPath, 'utf8'))
         .trim()
         .split(/\n/u)
         .map(function parseTurn(line) {
           return JSON.parse(line);
         });
-      assert.equal(turns.length, 4);
+      assert.equal(turns.length, 5);
       assert.equal(turns[0].pid, turns[1].pid, 'ordinary continuation must reuse one thread');
       assert.equal(turns[1].input.includes('B'), true);
       assert.equal(turns[1].input.includes('A'), false, 'live continuation should send latest-only input');
@@ -4865,12 +4876,21 @@ await runTest('Codex sessions recycle when Claude rewinds or compacts the transc
       assert.notEqual(turns[3].pid, turns[2].pid, 'compaction must replace the pre-summary thread');
       assert.match(turns[3].input, /Compacted summary/u);
       assert.match(turns[3].input, /D after compaction/u);
+      assert.notEqual(turns[4].pid, turns[3].pid);
+      assert.match(turns[4].input, /Do not edit files\.[\s\S]*Understood\.[\s\S]*Continue/u);
       assert.equal(
         entries.filter(function isDivergence(entry) {
           return entry.event === 'codex.session.transcript_diverged';
         }).length,
-        2
+        3
       );
+      const events = [];
+      await assert.rejects(manager.streamRequest(
+        claudeSessionRequest('contradiction'), codexUserRequest('contradict the delta'), route,
+        event => events.push(event)
+      ), error => error.status === 502 && /diverged/u.test(error.message));
+      assert.ok(events.some(event => event.type === 'text_delta' && event.text === 'PARTIAL'));
+      assert.ok(!events.some(event => event.type === 'boundary'));
       ok('rewinds and compaction replay the current authoritative transcript on clean threads');
     } finally {
       await manager.close();

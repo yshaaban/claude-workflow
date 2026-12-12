@@ -9,7 +9,7 @@ import {
   codexImageUrl, toolResultContentError, estimateCodexRequestTokens, referenceText,
   rejectCodexDocumentAttachment, renderCodexImage, turnImages,
 } from './codex-content.js';
-import { CODEX_REASONING_EFFORTS, resolveConfiguredCodexCapabilities } from './codex-capabilities.js';
+import { normalizeCodexReasoningEffort, resolveConfiguredCodexCapabilities } from './codex-capabilities.js';
 import { createCodexToolCatalog } from './codex-tool-catalog.js';
 import {
   codexOutputSchema, pendingUserSteer, rejectCodexCompaction, rejectInlineToolChanges,
@@ -87,8 +87,7 @@ const CODEX_DYNAMIC_TOOLS_ONLY_DISABLED_FEATURES = Object.freeze([
 ]);
 const INPUT_TRUNCATION_NOTICE = '[content omitted to fit Codex context budget]';
 const TRANSCRIPT_OMISSION_NOTICE = '[older transcript omitted to fit Codex context budget]';
-const NON_RESERVING_SELECTION_REASONS = new Set([
-  'matching_tool_result',
+const REPLAY_SELECTION_REASONS = new Set([
   'boundary_replay',
   'routing_reservation_replay',
 ]);
@@ -702,9 +701,11 @@ function requestFingerprint(requestBody) {
   return stableDigest(
     JSON.stringify({
       model: requestBody?.model || null,
-      system: requestBody?.system || null,
+      // An omitted field inherits the pending contract. Explicitly clearing
+      // it is a different request and must never replay a queued tool.
+      system: requestBody?.system,
       messages: requestBody?.messages || [],
-      tools: requestBody?.tools || [],
+      tools: requestBody?.tools,
       tool_choice: requestBody?.tool_choice || null,
       thinking: requestBody?.thinking || null,
       output_config: requestBody?.output_config || null,
@@ -906,7 +907,11 @@ function limitTextByCharBudget(text, maxChars) {
   const remainingChars = maxChars - marker.length;
   const headChars = Math.ceil(remainingChars / 2);
   const tailChars = Math.floor(remainingChars / 2);
-  return `${value.slice(0, headChars)}${marker}${value.slice(-tailChars)}`;
+  // Slice at absolute offsets: slice(-0) would restore the entire input.
+  // Each cut can split one UTF-16 pair. Drop only the incomplete half.
+  const head = value.slice(0, headChars).replace(/[\uD800-\uDBFF]$/u, '');
+  const tail = value.slice(value.length - tailChars).replace(/^[\uDC00-\uDFFF]/u, '');
+  return head + marker + tail;
 }
 
 function codexToolResultMaxBytes(config) {
@@ -1143,7 +1148,8 @@ function parseContiguousNumberedReadLines(text, expectedStart) {
   const records = [];
   let expected = expectedStart;
   for (const line of lines) {
-    const match = line.match(/^(\d+)(?:\t|:)(.*)$/u);
+    // Only CR/LF delimit records. U+2028 and U+2029 are legal file contents.
+    const match = line.match(/^(\d+)[\t:]/u);
     const number = match ? Number(match[1]) : 0;
     if (!match || !Number.isSafeInteger(number) || number !== expected) {
       return {
@@ -1235,6 +1241,19 @@ function unpageableReadResult(text, maxBytes, reason, options = {}) {
   };
 }
 
+function emptyReadDiagnostic(source, offset) {
+  // These are tool reports, not numbered source. Only recognize the complete
+  // Claude message and never promote its line count to verified coverage.
+  if (source === '<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>') {
+    return 'Claude Read reported an empty file. No source lines were returned.';
+  }
+  const match = source.match(
+    /^<system-reminder>Warning: the file exists but is shorter than the provided offset \(([1-9]\d*)\)\. The file has ([1-9]\d*) lines\.<\/system-reminder>$/u
+  );
+  if (!match || Number(match[1]) !== offset || Number(match[2]) >= offset) return null;
+  return `Claude Read reported that offset ${offset} is past EOF (${match[2]} lines). No source lines were returned.`;
+}
+
 function limitCodexReadToolResultText(text, maxBytes, options = {}) {
   const value = String(text || '');
   const originalBytes = Buffer.byteLength(value, 'utf8');
@@ -1281,6 +1300,24 @@ function limitCodexReadToolResultText(text, maxBytes, options = {}) {
   }
 
   const { source, annotation } = splitReadAnnotation(value);
+  const diagnostic = !options.readPartialNotice && emptyReadDiagnostic(source, request.offset);
+  if (diagnostic) {
+    // Never truncate a number into a different offset or line count.
+    const remaining = budget - byteLength(diagnostic);
+    const ancillary = readAnnotationSection(annotation, Math.max(0, remaining));
+    return {
+      text: remaining < 0
+        ? utf8PrefixByByteBudget('[Read returned no source lines]', budget)
+        : diagnostic + ancillary.text,
+      truncated: remaining < 0 || ancillary.truncated,
+      originalBytes,
+      originalTokenCount,
+      totalLines,
+      readToolResult: true,
+      readCoverageVerified: false,
+      readNoticeStatus: options.readNoticeStatus || 'none',
+    };
+  }
   const parsed = parseContiguousNumberedReadLines(source, request.offset);
   if (!parsed.valid) {
     return unpageableReadResult(value, budget, parsed.reason, options);
@@ -1521,14 +1558,13 @@ function codexThreadConfigOverrides(config, route = null, isolationOverrides = n
 
 function codexInputMaxTokens(config, route = null) {
   const explicitlyConfigured = numberOrDefault(config?.codex?.inputMaxTokens, 0);
-  if (explicitlyConfigured > 0) {
-    return Math.max(1, Math.trunc(explicitlyConfigured));
-  }
-
-  const capabilityBudget = Number(codexCapabilitiesForRoute(config, route)?.inputBudgetTokens || 0);
-  return capabilityBudget > 0
-    ? Math.max(1, Math.trunc(capabilityBudget))
-    : DEFAULT_INPUT_MAX_TOKENS;
+  const capabilityBudget = numberOrDefault(codexCapabilitiesForRoute(config, route)?.inputBudgetTokens, 0);
+  // Operators may lower the input budget, not spend the route's reserved headroom.
+  const limit = Math.min(
+    explicitlyConfigured > 0 ? explicitlyConfigured : Infinity,
+    capabilityBudget > 0 ? capabilityBudget : Infinity
+  );
+  return Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : DEFAULT_INPUT_MAX_TOKENS;
 }
 
 function effectiveCodexInputMaxTokens(config, route, contextWindow) {
@@ -1606,6 +1642,7 @@ function createBoundary(turnId, requestBody, usageBaseline = emptyUsage()) {
     outcome: null,
     error: null,
     done: null,
+    hasListeners: () => listeners.size !== 0,
     emit(event) {
       boundary.events.push(event);
       for (const listener of listeners) {
@@ -1889,11 +1926,7 @@ function canonicalContinuityMessage(message) {
 
 function continuityMessages(requestBody) {
   const messages = Array.isArray(requestBody?.messages) ? requestBody.messages : [];
-  return messages
-    .filter(function excludeSystemMessage(message) {
-      return message?.role !== 'system';
-    })
-    .map(canonicalContinuityMessage);
+  return messages.filter(message => message?.role !== 'system');
 }
 
 function outcomeAssistantMessage(outcome) {
@@ -1917,7 +1950,7 @@ function continuityFingerprint(messages) {
 }
 
 function makeContinuityAnchor(requestBody, outcome) {
-  const messages = continuityMessages(requestBody);
+  const messages = continuityMessages(requestBody).map(canonicalContinuityMessage);
   messages.push(canonicalContinuityMessage(outcomeAssistantMessage(outcome)));
   return {
     messageCount: messages.length,
@@ -1927,15 +1960,16 @@ function makeContinuityAnchor(requestBody, outcome) {
 
 function matchesContinuityAnchor(requestBody, anchor) {
   if (!anchor) {
+    // A prewarmed thread has no committed history; startTurn bootstraps it.
     return true;
   }
+  // The live path only forwards one user text/image message. Anything else
+  // needs the bounded transcript, even when the old prefix still matches.
   const messages = continuityMessages(requestBody);
-  if (messages.length < anchor.messageCount) {
-    return false;
-  }
-  return (
-    continuityFingerprint(messages.slice(0, anchor.messageCount)) === anchor.fingerprint
-  );
+  if (messages.length !== anchor.messageCount + 1 || messages.at(-1)?.role !== 'user') return false;
+  const blocks = normalizeContentBlocks(messages.at(-1).content, 'user message');
+  if (blocks.some(block => block?.type !== 'text' && block?.type !== 'image')) return false;
+  return continuityFingerprint(messages.slice(0, -1).map(canonicalContinuityMessage)) === anchor.fingerprint;
 }
 
 function renderLatestUserTranscriptInput(
@@ -2569,19 +2603,6 @@ function readRequestDiagnostics(requestBody, pendingToolCall = null) {
   return diagnostics;
 }
 
-function mapReasoningEffort(reasoningEffort) {
-  if (typeof reasoningEffort !== 'string' || reasoningEffort.trim() === '') {
-    return null;
-  }
-
-  const normalized = reasoningEffort.trim().toLowerCase();
-  if (!CODEX_REASONING_EFFORTS.includes(normalized)) {
-    return null;
-  }
-
-  return normalized;
-}
-
 function stableDigest(text) {
   // Session routing keys separate app-server threads that may contain
   // different users, tools, and system prompts. Keep the complete SHA-256
@@ -3192,7 +3213,8 @@ class CodexGatewaySession {
     this.pendingToolCall = null;
     this.queuedToolCalls = [];
     this.seenToolCallIds = new Set();
-    this.toolBoundaryFingerprints = new Set();
+    // Only calls handed to Claude belong here. Queued RPCs have no effects yet.
+    this.deliveredToolCalls = new Map(); // call ID -> request fingerprint
     this.failedToolTurns = options.failedToolTurns;
     this.toolTurnFailed = false;
     this.activeBoundary = null;
@@ -3501,14 +3523,20 @@ class CodexGatewaySession {
     this.connection.off('error', listeners.error);
   }
 
+  hasDeliveredToolRequest(fingerprint, resultIds) {
+    for (const [id, request] of this.deliveredToolCalls) {
+      if (request === fingerprint || resultIds.has(id)) return true;
+    }
+    return false;
+  }
+
   fenceFailedToolTurn(error, fingerprint = this.activeBoundary?.requestFingerprint) {
-    // An RPC merely queued by Codex has not been exposed to Claude. No tool
-    // could have run until at least one tool_use boundary was delivered.
-    if (!this.toolBoundaryFingerprints.size) return error;
+    if (!this.deliveredToolCalls.size) return error;
     this.toolTurnFailed = true;
-    if (fingerprint) this.toolBoundaryFingerprints.add(fingerprint);
+    const fingerprints = [...this.deliveredToolCalls.values()];
+    if (fingerprint) fingerprints.push(fingerprint);
     const failure = postToolFailure(error);
-    this.failedToolTurns?.remember(this.identityKey, this.toolBoundaryFingerprints, this.seenToolCallIds, failure);
+    this.failedToolTurns?.remember(this.identityKey, fingerprints, this.seenToolCallIds, failure);
     return failure;
   }
 
@@ -3697,7 +3725,7 @@ class CodexGatewaySession {
     const threadExists = Boolean(this.threadId);
     await this.ensureThread();
     const images = turnImages(requestBody);
-    const preparedInput = this.prepareTurnInput(requestBody, threadExists, {
+    const preparedInput = this.prepareTurnInput(requestBody, threadExists && this.transcriptAnchor !== null, {
       ...this.transcriptRenderOptions(), images,
     });
     const imageTokens = images.tokens(preparedInput.text);
@@ -3715,7 +3743,7 @@ class CodexGatewaySession {
     const tracer = this.scopedTracer(requestTracer);
     const contextWindow = this.knownModelContextWindow();
     const toolResultWindowMaxBytes = codexToolResultWindowMaxBytes(this.config);
-    const effort = mapReasoningEffort(this.route.reasoningEffort);
+    const effort = normalizeCodexReasoningEffort(this.route.reasoningEffort);
     traceLog(tracer, 'codex.turn.input_prepared', {
       thread_id: this.threadId,
       reasoning_effort: effort,
@@ -3731,7 +3759,7 @@ class CodexGatewaySession {
         : null,
     });
     this.seenToolCallIds.clear();
-    this.toolBoundaryFingerprints.clear();
+    this.deliveredToolCalls.clear();
     this.toolTurnFailed = false;
     const outputSchema = codexOutputSchema(requestBody);
     const result = await this.connection.request('turn/start', {
@@ -3760,11 +3788,14 @@ class CodexGatewaySession {
     if (pending.steering) {
       throw new GatewayError(409, 'invalid_request_error', 'A continuation for this tool result is already being applied.');
     }
-    if (!preservesPendingTools(this.effectiveTools, requestBody)) {
+    const instructionsChanged = requestBody.system !== undefined && renderSystemPrompt(requestBody) !== this.systemPrompt;
+    if (instructionsChanged || !preservesPendingTools(this.effectiveTools, requestBody)) {
       pending.ended = true;
       this.queuedToolCalls.length = 0;
       const error = new GatewayError(400, 'invalid_request_error',
-        'Cannot withdraw tools or change their input schemas during a pending Codex turn.');
+        instructionsChanged
+          ? 'Cannot change system instructions during a pending Codex turn.'
+          : 'Cannot withdraw tools or change their input schemas during a pending Codex turn.');
       throw this.fenceFailedToolTurn(error, requestFingerprint(requestBody));
     }
 
@@ -3985,7 +4016,6 @@ class CodexGatewaySession {
 
     const agentMessages = new Map();
     const agentMessageOrder = [];
-    let streamedAgentMessageId = null;
     let streamedAgentText = '';
     let rawUsageObserved = false;
     let toolUseSettleHandle = null;
@@ -4016,18 +4046,6 @@ class CodexGatewaySession {
     };
 
     const selectedAgentMessage = () => {
-      if (streamedAgentMessageId !== null) {
-        const streamedRecord = agentMessages.get(streamedAgentMessageId);
-        if (
-          streamedRecord &&
-          streamedRecord.delivery !== 'async' &&
-          (streamedRecord.phase === 'final_answer' || streamedRecord.phase === null)
-        ) {
-          return streamedRecord;
-        }
-        return null;
-      }
-
       for (let index = agentMessageOrder.length - 1; index >= 0; index -= 1) {
         if (
           agentMessageOrder[index].delivery !== 'async' &&
@@ -4058,23 +4076,8 @@ class CodexGatewaySession {
         return;
       }
 
-      if (streamedAgentMessageId === null) {
-        streamedAgentMessageId = selected.id;
-      }
-      if (selected.id !== streamedAgentMessageId) {
-        return;
-      }
-
       const text = String(selected.text);
-      if (!text.startsWith(streamedAgentText)) {
-        traceLog(tracer, 'codex.agent_message.stream_diverged', {
-          turn_id: turnId,
-          item_id: selected.id,
-          emitted_chars: streamedAgentText.length,
-          completed_chars: text.length,
-        });
-        return;
-      }
+      if (!text.startsWith(streamedAgentText)) return;
 
       const suffix = text.slice(streamedAgentText.length);
       if (!suffix) {
@@ -4098,7 +4101,7 @@ class CodexGatewaySession {
       // next event-loop turn.
       agentTextFlushHandle = setImmediate(() => {
         agentTextFlushHandle = null;
-        emitSelectedAgentTextSuffix();
+        if (boundary.hasListeners()) emitSelectedAgentTextSuffix();
       });
     };
 
@@ -4123,13 +4126,23 @@ class CodexGatewaySession {
         return;
       }
 
+      // A completed item can supersede a delta. JSON can still use the
+      // authoritative text, but an SSE consumer cannot retract a prefix.
+      if (!outcome.text.startsWith(streamedAgentText)) {
+        traceLog(tracer, 'codex.agent_message.stream_diverged', {
+          turn_id: turnId, item_id: selectedAgentMessage()?.id || null,
+          emitted_chars: streamedAgentText.length, completed_chars: outcome.text.length,
+        });
+        failBoundary(new GatewayError(502, 'api_error', 'Codex final text diverged from the streamed response.'));
+        return;
+      }
       cleanup();
       emitSelectedAgentTextSuffix();
       if (outcome.type === 'tool_use') {
-        this.toolBoundaryFingerprints.add(boundary.requestFingerprint);
+        this.deliveredToolCalls.set(outcome.toolCall.id, boundary.requestFingerprint);
         this.captureInterBoundaryEvents(turnId, boundary.usageBaseline, tracer);
       } else {
-        this.toolBoundaryFingerprints.clear();
+        this.deliveredToolCalls.clear();
       }
       boundary.finished = true;
       if (!boundary.queuedToolCall) populateEstimatedUsage(boundary, requestBody, outcome);
@@ -4430,6 +4443,14 @@ class CodexGatewaySession {
     }
 
     const removeListener = boundary.addListener(queueEvent);
+    // The manager races each subscriber against its own signal. Detach this
+    // writer too, even if another subscriber keeps the Codex turn running.
+    function detachAbortedWriter() {
+      removeListener();
+      recordEventFailure(signal.reason || new GatewayError(499, 'api_error', 'response stream aborted'));
+    }
+    if (signal?.aborted) detachAbortedWriter();
+    else signal?.addEventListener('abort', detachAbortedWriter, { once: true });
     try {
       const boundaryResult = boundary.done.then(
         function boundarySucceeded(value) {
@@ -4454,6 +4475,7 @@ class CodexGatewaySession {
       }
       return outcome.value;
     } finally {
+      signal?.removeEventListener('abort', detachAbortedWriter);
       removeListener();
     }
   }
@@ -4535,7 +4557,7 @@ class CodexGatewaySession {
     this.pendingToolCall = null;
     this.queuedToolCalls = [];
     this.activeBoundary = null;
-    this.toolBoundaryFingerprints.clear();
+    this.deliveredToolCalls.clear();
     this.transcriptAnchor = null;
     this.bootstrapMode = 'transcript';
     this.toolResultWindowBytes = 0;
@@ -4623,7 +4645,8 @@ export class CodexSessionManager {
   }
 
   reserveSessionForRequest(session, selection, requestTracer = null) {
-    if (!session || NON_RESERVING_SELECTION_REASONS.has(selection.selectionReason)) {
+    if (!session || selection.selectionReason === 'matching_tool_result' ||
+        REPLAY_SELECTION_REASONS.has(selection.selectionReason)) {
       return null;
     }
 
@@ -4668,13 +4691,25 @@ export class CodexSessionManager {
     }
 
     for (const [sessionKey, session] of identityEntries) {
-      if (session.activeBoundary?.requestFingerprint === requestIdFingerprint) {
+      // Once Claude supplies a result with user steering, the old tool is
+      // acknowledged even while Codex is still processing turn/steer.
+      if (!session.pendingToolCall?.steering && session.activeBoundary?.requestFingerprint === requestIdFingerprint) {
         return {
           sessionKey,
           session,
           selectionReason: 'boundary_replay',
           requestFingerprint: requestIdFingerprint,
         };
+      }
+    }
+
+    // The exact latest response may be replayed above. Once another boundary
+    // has taken over, neither an earlier request nor a modified copy of an
+    // accepted result is independent work. Never fork it or disturb its owner.
+    for (const [, session] of identityEntries) {
+      if (session.hasDeliveredToolRequest?.(requestIdFingerprint, toolResultIds)) {
+        throw postToolFailure(new GatewayError(400, 'invalid_request_error',
+          'The Codex turn has already advanced past this tool request.'));
       }
     }
 
@@ -4796,7 +4831,10 @@ export class CodexSessionManager {
       this.watchSession(selection.sessionKey, session);
     } else {
       session.assertCompatible(route, requestBody, {
-        skipToolSignature: selection.selectionReason === 'matching_tool_result',
+        // The exact replay fingerprint already includes the tool list that
+        // passed continuation validation, which may omit the original schemas.
+        skipToolSignature: selection.selectionReason === 'matching_tool_result' ||
+          selection.selectionReason === 'boundary_replay',
       });
     }
 
@@ -5002,7 +5040,7 @@ export class CodexSessionManager {
       },
       req.abortSignal,
       reservation,
-      !['boundary_replay', 'routing_reservation_replay'].includes(selectionReason)
+      !REPLAY_SELECTION_REASONS.has(selectionReason) && !session.pendingToolCall?.steering
     );
   }
 
@@ -5138,11 +5176,13 @@ export class CodexSessionManager {
     run,
     signal,
     reservation = null,
-    abortSessionOnSignal = true
+    ownsTurn = true
   ) {
     try {
-      return await this.runWithAbort(session, run, signal, abortSessionOnSignal);
+      return await this.runWithAbort(session, run, signal, ownsTurn);
     } catch (error) {
+      // A replay subscriber owns its response, never the shared process.
+      if (!ownsTurn) throw error;
       if (session.connection?.closed && !signal?.aborted) {
         error = session.fenceFailedToolTurn?.(error) || error;
       }
@@ -5156,13 +5196,18 @@ export class CodexSessionManager {
     }
   }
 
-  async runWithAbort(session, run, signal, abortSessionOnSignal = true) {
+  async runWithAbort(session, run, signal, ownsTurn = true) {
     if (!signal) {
       return run();
     }
 
     function abortError() {
       if (signal.reason instanceof GatewayError) {
+        // Record a post-tool deadline before interrupt/close can replace it
+        // with a secondary failure or discard the turn's delivery history.
+        if (ownsTurn && signal.reason.status === 504) {
+          return session.fenceFailedToolTurn?.(signal.reason) ?? signal.reason;
+        }
         return signal.reason;
       }
 
@@ -5175,8 +5220,8 @@ export class CodexSessionManager {
 
     if (signal.aborted) {
       const error = abortError();
-      if (abortSessionOnSignal) {
-        await this.abortSession(session.sessionKey, error);
+      if (ownsTurn) {
+        await this.abortSession(session.sessionKey, error, session);
       }
       throw error;
     }
@@ -5200,13 +5245,13 @@ export class CodexSessionManager {
 
       function onAbort() {
         const error = abortError();
-        if (abortSessionOnSignal) {
+        if (ownsTurn) {
           if (settled) {
             return;
           }
           settled = true;
           cleanup();
-          Promise.resolve(manager.abortSession(session.sessionKey, error)).then(
+          Promise.resolve(manager.abortSession(session.sessionKey, error, session)).then(
             function abortComplete() {
               reject(error);
             },
@@ -5248,9 +5293,9 @@ export class CodexSessionManager {
     });
   }
 
-  async abortSession(sessionKey, reason) {
+  async abortSession(sessionKey, reason, owner = null) {
     const session = this.sessions.get(sessionKey);
-    if (!session) {
+    if (!session || (owner && session !== owner)) {
       return;
     }
 

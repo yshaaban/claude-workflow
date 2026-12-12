@@ -459,21 +459,65 @@ function shouldTranslateReasoningEffort(route) {
   return !(supportsThinkingControls(route) && route.thinking?.type === 'disabled');
 }
 
-function parseToolArguments(toolCall) {
-  const parsed = parseJsonObject(
-    toolCall.function?.arguments || '{}',
-    `tool call ${toolCall.id || toolCall.function?.name || 'unknown'}`
-  );
-
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new GatewayError(
-      502,
-      'api_error',
-      'upstream returned tool arguments that were not a JSON object'
-    );
+// The gateway requests one assistant choice. Some providers send a separate
+// usage-only frame after the last delta, without any choices.
+export function openAiAssistantChoice(payload, stream = false) {
+  const choices = payload?.choices;
+  if (payload?.error) throw new GatewayError(502, 'api_error', 'Upstream reported a Chat error');
+  if (stream && payload?.usage && (!choices || (Array.isArray(choices) && !choices.length))) return null;
+  const choice = choices?.[0];
+  const message = stream ? (choice?.delta ?? (choice?.finish_reason ? {} : null)) : choice?.message;
+  if (!Array.isArray(choices) || choices.length !== 1 || (choice?.index ?? 0) !== 0 ||
+      !message || typeof message !== 'object' || Array.isArray(message) ||
+      (message.role != null && message.role !== 'assistant') ||
+      (message.reasoning_content != null && typeof message.reasoning_content !== 'string') ||
+      (stream && message.content != null && typeof message.content !== 'string')) {
+    throw new GatewayError(502, 'api_error', 'Upstream returned an invalid Chat assistant choice');
   }
+  return choice;
+}
 
-  return parsed;
+// Both JSON and SSE must accept the entire batch before publishing a single
+// executable block or caching reasoning for the next request.
+export function validatedOpenAiToolUses(finishReason, calls, request) {
+  const tools = calls ?? [];
+  if (finishReason === 'content_filter') {
+    const error = new GatewayError(502, 'api_error', 'Upstream stopped the completion (content_filter)');
+    error.retryable = false;
+    throw error;
+  }
+  if (!Array.isArray(tools) || !['stop', 'length', 'tool_calls'].includes(finishReason) ||
+      (tools.length > 0) !== (finishReason === 'tool_calls')) {
+    throw new GatewayError(502, 'api_error', 'Upstream completion is incomplete or inconsistent with its tool calls');
+  }
+  const choice = request?.tool_choice;
+  if (tools.length > 1 && choice?.disable_parallel_tool_use) {
+    throw new GatewayError(502, 'api_error', 'Upstream returned parallel calls when disabled');
+  }
+  const offered = request && tools.length && new Set(
+    Array.isArray(request.tools) ? request.tools.map(tool => tool?.name) : []
+  );
+  const ids = new Set();
+  return tools.map(call => {
+    const id = call?.id;
+    const name = call?.function?.name;
+    const args = call?.function?.arguments;
+    if (typeof id !== 'string' || !id.trim() || ids.has(id) ||
+        typeof name !== 'string' || !name.trim() || typeof args !== 'string' ||
+        (call.type != null && call.type !== 'function')) {
+      throw new GatewayError(502, 'api_error', 'Upstream returned a duplicate or incomplete tool call');
+    }
+    if (offered && (!offered.has(name) || choice?.type === 'none' ||
+        (choice?.type === 'tool' && choice.name !== name))) {
+      throw new GatewayError(502, 'api_error', 'Upstream selected a tool unavailable on this request');
+    }
+    ids.add(id);
+    const input = parseJsonObject(args, 'tool arguments');
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new GatewayError(502, 'api_error', 'Upstream returned tool arguments that were not a JSON object');
+    }
+    return { type: 'tool_use', id, name, input };
+  });
 }
 
 function textBlocksFromMessageContent(content) {
@@ -645,16 +689,9 @@ export function translateOpenAiResponseToAnthropic(
   requestId,
   options = {}
 ) {
-  const choice = responseBody.choices?.[0];
-  if (!choice?.message) {
-    throw new GatewayError(
-      502,
-      'api_error',
-      'upstream returned no assistant message'
-    );
-  }
-
-  const toolCalls = choice.message.tool_calls || [];
+  const choice = openAiAssistantChoice(responseBody);
+  const toolCalls = validatedOpenAiToolUses(choice.finish_reason, choice.message.tool_calls, options.request);
+  const textBlocks = textBlocksFromMessageContent(choice.message.content);
   const reasoningContent = choice.message.reasoning_content || '';
   if (reasoningContent) {
     for (const toolCall of toolCalls) {
@@ -666,15 +703,8 @@ export function translateOpenAiResponseToAnthropic(
     ...(options.emitReasoningContent && reasoningContent
       ? [{ type: 'thinking', thinking: reasoningContent, signature: '' }]
       : []),
-    ...textBlocksFromMessageContent(choice.message.content),
-    ...toolCalls.map(function toToolUse(toolCall) {
-      return {
-        type: 'tool_use',
-        id: toolCall.id || randomId('toolu'),
-        name: toolCall.function?.name || 'unknown_tool',
-        input: parseToolArguments(toolCall),
-      };
-    }),
+    ...textBlocks,
+    ...toolCalls,
   ];
 
   return {

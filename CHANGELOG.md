@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.2 - 2026-12-12
+
+- Keep intervening instructions when Claude resumes a Codex conversation.
+  Reject stale tool calls during a live turn and stop queued calls if the
+  system instructions change. Disconnecting a retry leaves the original turn running.
+- Validate every tool in a Chat Completions response before forwarding any
+  call. Report contradictory Codex output and close stalled connections at
+  the request deadline.
+- Respect the selected model's input budget, preserve Unicode in numbered
+  Read pages, and distinguish empty files and offsets past EOF from source lines.
+- Reject malformed model metadata and unsupported Codex effort settings.
+  Check that shared setup and the daemon use the same Codex executable and
+  login directory. Allow DeepSeek and its runner to be configured together
+  before adding a key.
+
 ## 0.7.1 - 2026-12-12
 
 - Check Codex versions and model availability before launching Claude. On WSL,

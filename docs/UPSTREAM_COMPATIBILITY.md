@@ -52,9 +52,11 @@ window to Claude. The bundled Codex 0.177.3 catalog reports these values:
 | GPT-6.2 Sol direct main, standard | 500,000 | 475,000 | 450,000 |
 | All three models, long (default) | 872,000 | 828,400 | 784,800 |
 
-A raw override is clamped to the selected model's maximum. A `[1m]` suffix
-does not change that limit. An individual tool result has a separate size
-limit. For a large review, use [bounded reads and diff hunks](LARGE_FILES_AND_DIFFS.md).
+A raw override cannot exceed the selected model's maximum. A `[1m]` suffix
+does not change that limit. `ULTRATHINK_GATEWAY_CODEX_INPUT_MAX_TOKENS` can
+reduce the input budget but cannot increase it. Set it to `0` to use the
+model budget. Individual tool results have separate limits. For a large
+review, use [bounded reads and diff hunks](LARGE_FILES_AND_DIFFS.md).
 
 Launch, setup, and doctor check both the delegated runner and any direct
 Codex main route before sending a prompt. On WSL, path checks come before
@@ -65,7 +67,17 @@ Check `codex debug models --bundled` for the installed catalog. If the model
 is missing, Workflow also checks the online catalog (`codex debug models`).
 If neither lists GPT-6.3 Astra, update Codex or select an available model,
 for example `claude-workflow config --agents gpt-6.2-astra --effort medium`.
-Catalog presence does not guarantee hosted access.
+The selected ID must appear once and report a positive context window.
+An explicit effort must be representable by the gateway and supported by
+the model when the catalog lists efforts. Catalog presence does not
+guarantee hosted access.
+
+For `setup --shared`, use an absolute `CODEX_HOME` or leave it unset.
+Setup checks that the daemon will use the same executable and login
+directory it tested. A direct daemon start rejects a missing or malformed
+model entry. If catalog discovery is temporarily unavailable, the daemon
+logs a warning and can serve other providers. A Codex connection still
+requires a valid catalog.
 
 ## Codex effort
 
@@ -146,10 +158,23 @@ upstream response body and status. It forwards retry hints and converts HTTP
 dates to whole seconds as required by the [Claude Code gateway protocol](https://code.claude.com/docs/en/llm-gateway-protocol#response-headers).
 Generated streams send pings during quiet turns. A ping keeps the connection
 alive but doesn't extend the request timeout.
+If the client stops reading and the output buffer is still full at the
+deadline, the gateway closes the connection to free its request slot.
+
+For Chat Completions routes, the gateway checks the whole tool batch before
+returning any call to Claude. Calls need distinct IDs, available tool names
+and JSON object arguments. A streamed batch also needs a `tool_calls`
+finish reason and a `[DONE]` marker. A partial batch is never executable.
 
 Codex RPC retries are limited to explicit admission rejections (`-32001`).
 If the app-server stops or returns malformed frames, the pending request
 fails. A disconnected turn is not evidence that a tool never ran.
+
+After a completed turn, Codex can reuse a thread when the transcript
+matches and Claude appends one user message containing text or images.
+If Claude supplies intervening history, the gateway starts a new thread
+with the bounded transcript. If Codex contradicts text already streamed
+to Claude, the gateway reports an error instead of a successful completion.
 
 A user correction beside a tool result is user input, not output from that
 tool. The Codex adapter keeps these roles separate. It passes a requested
@@ -159,8 +184,9 @@ requires a new turn.
 Claude can omit the tool list when returning a result. If it supplies one,
 the gateway checks that the tools already available to Codex still have
 the same inputs. Reordering them or updating their descriptions is fine.
-Withdrawing a tool, selecting `tool_choice: none`, or changing an input
-schema stops the pending turn before another queued call reaches Claude.
+Withdrawing a tool, selecting `tool_choice: none`, changing an input
+schema or replacing the thread's system instructions stops the pending
+turn before another queued call reaches Claude.
 Check the effects of the previous call before starting a new request.
 
 Codex cannot replay Anthropic's signed compaction blocks or change its
@@ -175,8 +201,13 @@ does not trigger a model retry. Check what the tool did before starting a
 different request. The gateway does not treat successful answer text as an
 overflow error.
 
-Within the same Claude session/agent identity, delayed duplicate requests and
-tool results are rejected even after the failed Codex process has been replaced.
+During a live turn, an exact retry can rejoin the current response. Once
+the turn advances, the gateway rejects requests and results for earlier
+tool calls. A retrying client can disconnect without cancelling the original
+request. After success, rewinding the conversation can repeat an action.
+
+After a failed tool turn, the gateway rejects delayed duplicates from the
+same Claude session and agent even if the Codex process has been replaced.
 This is a bounded, in-memory safeguard, not an exactly-once guarantee: it
 retains only request and call-ID digests and error status/type, for up to
 30 minutes, 1,024 keys per identity and 256 identities. Restarting the
@@ -194,6 +225,8 @@ contract that owns the decision:
 | Claude advertises the wrong context or rejects an effort | Resolve the model, profile and effort for the affected route. Two routes can use the same model at different efforts. | `node --test test/codex-capabilities.test.js` |
 | A rebuilt Read reports different source lines than the live call | Check the matching tool call, adjacent Claude notice and outgoing byte budget. A final transcript budget can shorten the page. | `node --test test/codex-read-paging.test.js` |
 | A tool result arrives after its Codex turn ended | Check the turn ID and whether Claude had already received the call. A retry warning is not a terminal error. | `node test/codex-provider-hardening.test.js` |
+| A retry appears to repeat a tool | Check the session, agent, current request and delivered call IDs. | `node --test test/codex-appserver-protocol-hardening.test.js` |
+| A Chat route returns a partial batch or the gateway stops accepting requests | Check the finish reason, event framing and downstream timeout. | `node --test test/claude-gateway-http-contract.test.js` |
 
 Run `npm run test:upstream-compatibility` with both CLIs installed. It fails
 if either executable is missing. It checks actual tool advertisements on the

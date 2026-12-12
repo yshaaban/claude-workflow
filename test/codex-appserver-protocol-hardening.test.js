@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import { CodexSessionManager } from '../js/gateway/codex-provider.js';
+import { GatewayError } from '../js/gateway/model-routing.js';
 
 const CLAUDE_MODEL = 'claude-sonnet-4-7';
 
@@ -268,6 +269,13 @@ function sendBatch(values) {
 }
 const threadId = 'thread-error';
 const turnId = 'turn-error';
+function afterMarker(suffix, run) {
+  const timer = setInterval(() => {
+    if (!fs.existsSync(logPath + suffix)) return;
+    clearInterval(timer);
+    run();
+  }, 10);
+}
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', function onLine(line) {
   const message = JSON.parse(line);
@@ -278,6 +286,16 @@ rl.on('line', function onLine(line) {
   if (message.method === 'thread/start') {
     log({ event: 'thread_start' });
     send({ id: message.id, result: { thread: { id: threadId } } });
+    return;
+  }
+  if (message.method === 'turn/steer' && errorType === 'hold') {
+    log({ event: 'steer' });
+    afterMarker('.steered', () => send({ id: message.id, result: { turnId } }));
+    return;
+  }
+  if (message.method === 'turn/interrupt' && errorType === 'hold') {
+    log({ event: 'interrupt' });
+    send({ id: message.id, error: { code: -32603, message: 'interrupt rejected' } });
     return;
   }
   if (message.method === 'turn/start' || ([901, 902].includes(message.id) && message.result)) {
@@ -307,6 +325,19 @@ rl.on('line', function onLine(line) {
       log({ event: 'tool_result' });
       if (mode === 'after_parallel' && message.id === 901) return;
       if (errorType === 'transport_exit') process.exit(2);
+      if (errorType === 'hold') {
+        send({ method: 'thread/tokenUsage/updated', params: {
+          threadId, turnId, tokenUsage: { last: { inputTokens: 3, outputTokens: 1 } }
+        } });
+        afterMarker('.release', () => {
+          sendBatch([
+            { method: 'item/completed', params: { threadId, turnId,
+              item: { id: 'answer', type: 'agentMessage', text: 'Finished.' } } },
+            { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } }
+          ]);
+        });
+        return;
+      }
     }
     const errorMessages = {
       serverOverloaded: 'typed overload',
@@ -830,6 +861,104 @@ test('typed rateLimitExceeded maps to retryable 429 without replay', async () =>
   }
 });
 
+function resultBody(previous, { id, name, input }) {
+  return { ...previous, messages: [...previous.messages,
+    { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'recorded marker' }] },
+  ] };
+}
+
+async function heldToolTurn(t, mode = 'after_tool') {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-held-tool-'));
+  const command = path.join(cwd, 'fake-codex');
+  const log = path.join(cwd, 'events');
+  await makeExecutable(command, typedTurnErrorAppServer(log, 'hold', false, mode));
+  const config = managerConfig(command, cwd);
+  config.codex.pendingToolTimeoutMs = 0;
+  const manager = new CodexSessionManager(config);
+  t.after(async () => { await manager.close(); await fs.rm(cwd, { recursive: true, force: true }); });
+  const req = request('held');
+  const original = { ...body('Record the marker.'), tools: [
+    { name: 'Record', description: 'Record one marker.', input_schema: { type: 'object' } },
+  ] };
+  const first = await manager.processRequest(req, original, route());
+  return { manager, req, original, firstResult: resultBody(original, first.toolCall), log };
+}
+
+test('only the current tool boundary can be replayed while a live turn advances', { timeout: 8000 }, async t => {
+  const { manager, req, original, firstResult, log } = await heldToolTurn(t, 'after_parallel');
+  const send = candidate => manager.processRequest(req, candidate, route());
+  const blocked = candidate => assert.rejects(send(candidate), error =>
+    error.status === 400 && error.retryable === false && error.unsafeToReplayToolTurn === true);
+  assert.equal((await send(original)).toolCall.id, 'once');
+  delete firstResult.tools; // result-only continuation, not an explicit withdrawal
+  firstResult.messages.at(-1).content.push({ type: 'text', text: 'Continue once.' });
+  const steering = send(firstResult);
+  await waitFor(async () => (await readJsonLines(log)).some(e => e.event === 'steer'), 'user steering');
+  await blocked(original);
+  await fs.writeFile(log + '.steered', '');
+  const second = await steering;
+  assert.equal(second.toolCall.id, 'twice');
+  const changed = structuredClone(firstResult);
+  changed.messages.at(-1).content[0].content += ' (late copy)';
+  await blocked(original);
+  await blocked(changed);
+  assert.deepEqual(await send(firstResult), second);
+  await blocked({ ...firstResult, tools: [] });
+  await blocked({ ...firstResult, system: '' });
+  const finalResult = resultBody(firstResult, second.toolCall);
+  const final = send(finalResult);
+  await waitFor(async () => (await readJsonLines(log)).filter(e => e.event === 'tool_result').length === 2,
+    'both tool replies');
+  await blocked(firstResult);
+  await blocked(original);
+  assert.equal((await send({ ...original, messages: body('A separate side question.').messages })).text, 'Recovered.');
+  await fs.writeFile(log + '.release', '');
+  assert.equal((await final).text, 'Finished.');
+  assert.equal((await send(finalResult)).text, 'Finished.');
+  assert.deepEqual((await readJsonLines(log)).map(e => e.event),
+    ['thread_start', 'turn_start', 'steer', 'tool_result', 'tool_result', 'thread_start', 'turn_start']);
+  // With no transport ID a deliberate rewind after success is not a stale live request.
+  assert.equal((await send(original)).text, 'Recovered.');
+});
+
+test('first post-tool owner timeout carries the same no-retry warning as later requests', { timeout: 8000 }, async t => {
+  const { manager, original, firstResult, log } = await heldToolTurn(t);
+  const controller = new AbortController();
+  const check = promise => assert.rejects(promise, error => error.status === 504 && error.retryable === false &&
+    error.unsafeToReplayToolTurn === true && /check its effects/iu.test(error.message));
+  const pending = manager.processRequest(request('held', controller.signal), firstResult, route());
+  await waitFor(async () => (await readJsonLines(log)).some(e => e.event === 'tool_result'), 'tool reply');
+  controller.abort(new GatewayError(504, 'api_error', 'gateway request timed out'));
+  await check(pending);
+  for (const retry of [original, firstResult]) await check(manager.processRequest(request('held'), retry, route()));
+  assert.deepEqual((await readJsonLines(log)).map(e => e.event),
+    ['thread_start', 'turn_start', 'tool_result', 'interrupt']);
+});
+
+test('a failed or aborted replay subscriber stops receiving events without evicting the owner', { timeout: 8000 }, async t => {
+  const { manager, req, firstResult, log } = await heldToolTurn(t);
+  const owner = manager.processRequest(req, firstResult, route()).catch(error => ({ error }));
+  const observed = [];
+  for (const status of [499, 504]) {
+    const controller = new AbortController();
+    const events = [];
+    const replay = manager.streamRequest(request('held', controller.signal), firstResult, route(),
+      event => events.push(event.type));
+    await waitFor(() => events.length, 'replayed usage');
+    controller.abort(new GatewayError(status, 'api_error', 'subscriber cancelled'));
+    await assert.rejects(replay, { status, message: 'subscriber cancelled' });
+    observed.push(events);
+  }
+  await assert.rejects(manager.streamRequest(req, firstResult, route(), () => {
+    throw new Error('subscriber write failed');
+  }), /subscriber write failed/u);
+  await fs.writeFile(log + '.release', '');
+  assert.equal((await owner).text, 'Finished.');
+  assert.deepEqual(observed, [['usage'], ['usage']]);
+  assert.deepEqual((await readJsonLines(log)).map(e => e.event), ['thread_start', 'turn_start', 'tool_result']);
+});
+
 for (const [errorType, status, mode] of [
   ['rateLimitExceeded', 429, 'after_tool'], ['contextWindowExceeded', 400, 'after_parallel'],
   ['serverOverloaded', 503, 'after_tool'], ['transport_exit', 502, 'after_tool'],
@@ -847,12 +976,6 @@ for (const [errorType, status, mode] of [
   ] };
   const first = await manager.processRequest(req, original, route());
   assert.equal(first.type, 'tool_use');
-  function resultBody(previous, { id, name, input }) {
-    return { ...original, messages: [...previous.messages,
-    { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'recorded marker' }] },
-    ] };
-  }
   const firstResult = resultBody(original, first.toolCall);
   let continuation = firstResult;
   if (mode === 'after_parallel') {

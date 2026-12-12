@@ -47,7 +47,7 @@ allowing Git dependencies throughout the dependency tree:
 
 ```bash
 npm install --global --allow-git=root \
-  git+https://github.com/yshaaban/claude-workflow.git#v0.7.1
+  git+https://github.com/yshaaban/claude-workflow.git#v0.7.2
 ```
 
 Use a user-owned npm prefix, nvm, Volta, or another Node version manager if a
@@ -234,12 +234,14 @@ cannot reuse its thinking blocks. See Anthropic's
 
 ### DeepSeek V4.1 Flash
 
-Add `DEEPSEEK_API_KEY=your_deepseek_api_key` to `~/.claude-workflow.env`, protect
-it with `chmod 600 ~/.claude-workflow.env`, then select the route:
+Select the preset, then add `DEEPSEEK_API_KEY=your_deepseek_api_key` to
+the private configuration file when your editor opens:
 
 ```bash
 codex login
 claude-workflow config --main deepseek
+${EDITOR:-vi} ~/.claude-workflow.env
+chmod 600 ~/.claude-workflow.env
 claude-workflow setup
 claude-workflow
 ```
@@ -294,6 +296,7 @@ confirm model and plan availability in Kimi's
 claude-workflow config --main kimi
 ${EDITOR:-vi} ~/.claude-workflow.env
 chmod 600 ~/.claude-workflow.env
+claude-workflow setup
 claude-workflow
 ```
 
@@ -329,6 +332,7 @@ for key and endpoint pairing.
 claude-workflow config --main qwen
 ${EDITOR:-vi} ~/.claude-workflow.env
 chmod 600 ~/.claude-workflow.env
+claude-workflow setup
 claude-workflow
 ```
 
@@ -371,7 +375,7 @@ per-launch loopback gateway
     ├── Anthropic
     ├── Codex app-server
     ├── Kimi Anthropic-compatible API
-    └── Qwen OpenAI-compatible API
+    └── Qwen and DeepSeek Chat Completions APIs
 ```
 
 By default, each launcher gets a gateway on an operating-system-assigned
@@ -381,11 +385,14 @@ is not an OS-user security boundary; see
 [Security boundaries](#security-boundaries).
 
 Codex sessions use the installed app-server protocol and keep one process alive
-across genuine continuations. Cancellation interrupts the turn and releases
-its thread subscription. If cleanup cannot be confirmed, the gateway retires
-the process before reuse. Admission pressure
-returns a retryable overload response rather than growing the session pool
-without bound, and in-progress turns are never replayed after partial output.
+across genuine continuations. Cancelling the original request interrupts
+the turn and releases its thread subscription. If cleanup cannot be confirmed,
+the gateway retires the process. A full session pool returns a retryable
+overload response. An exact retry can rejoin the current response and
+disconnect without cancelling the original request. Once the turn
+advances, the gateway rejects retries of earlier tool calls. After a timeout,
+check what the tool did before repeating the request. See
+[continuations and retries](docs/UPSTREAM_COMPATIBILITY.md#continuation-retries-and-output-contracts).
 
 Claude supplies the tool catalog and executes calls. Codex sees the schemas Claude
 advertises for that session, including its built-in tools and configured MCP
@@ -514,9 +521,10 @@ claude-workflow-gateway status
 The daemon binds to `127.0.0.1:4318` by default. Its state, generated
 environment, logs, and traces are owner-only. Codex model-catalog probes and
 app-server processes run from that managed state directory. `setup --shared`
-verifies that the caller and state directory resolve the same Codex executable;
-if a cwd-relative `PATH` entry makes them differ, set
-`ULTRATHINK_GATEWAY_CODEX_COMMAND` to an absolute executable path.
+checks that the configured Codex working directory and the daemon's state
+directory resolve the same Codex executable and login directory. If they
+differ, set `ULTRATHINK_GATEWAY_CODEX_COMMAND` to an absolute path and either
+unset `CODEX_HOME` or use an absolute path for it.
 
 The manager derives the runtime revision from installed sources, effective user
 configuration, and the selected Node.js and Codex executables. An unused
@@ -686,7 +694,7 @@ Install the supported GitHub tag and check the version:
 
 ```bash
 npm install --global --allow-git=root \
-  git+https://github.com/yshaaban/claude-workflow.git#v0.7.1
+  git+https://github.com/yshaaban/claude-workflow.git#v0.7.2
 claude-workflow --version
 ```
 

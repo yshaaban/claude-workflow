@@ -60,6 +60,18 @@ const PERSISTENT_EFFORTS = Object.freeze([...ULTRA_EFFORTS, 'persistent']);
 // Each model's catalog further restricts these values.
 export const CODEX_REASONING_EFFORTS = Object.freeze(['minimal', ...PERSISTENT_EFFORTS]);
 
+// An absent effort delegates to Codex. Never silently turn an explicit effort
+// into the server default, even for an unfamiliar model or a new catalog level.
+export function normalizeCodexReasoningEffort(value) {
+  const effort = String(value ?? '').trim().toLowerCase();
+  if (!effort) return null;
+  if (!CODEX_REASONING_EFFORTS.includes(effort)) {
+    throw new GatewayError(400, 'invalid_request_error',
+      `unsupported Codex reasoning effort ${effort}; choose one of ${CODEX_REASONING_EFFORTS.join(', ')}`);
+  }
+  return effort;
+}
+
 function knownModel(contextWindow, reasoningEfforts = ULTRA_EFFORTS, maxContextWindow = 872_000) {
   return Object.freeze({
     contextWindow,
@@ -93,14 +105,6 @@ function positiveInteger(value, fallback) {
     return fallback;
   }
   return Math.trunc(number);
-}
-
-function percent(value, fallback) {
-  const number = Number(value);
-  if (!Number.isFinite(number) || number <= 0 || number > 100) {
-    return fallback;
-  }
-  return number;
 }
 
 function normalizedToolOutputTruncationPolicy(value, fallback = null) {
@@ -174,31 +178,41 @@ export function readCodexModelCatalog(command, cwd, env, bundledOnly) {
 }
 
 function normalizedCatalogModel(model) {
-  if (!model || typeof model !== 'object') {
-    return null;
-  }
-  const contextWindow = positiveInteger(model.context_window, 0);
-  if (!contextWindow) {
+  // Older catalogs may omit optional fields. Invalid numbers and ambiguous
+  // entries are not evidence of a usable route or a truthful context window.
+  const contextWindow = model.context_window;
+  const maxContextWindow = model.max_context_window ?? contextWindow;
+  const effectiveContextWindowPercent =
+    model.effective_context_window_percent ?? DEFAULT_EFFECTIVE_CONTEXT_PERCENT;
+  const levels = model.supported_reasoning_levels ?? [];
+  if (!Number.isSafeInteger(contextWindow) || contextWindow <= 0 ||
+      !Number.isSafeInteger(maxContextWindow) || maxContextWindow < contextWindow ||
+      !Number.isFinite(effectiveContextWindowPercent) ||
+      effectiveContextWindowPercent <= 0 || effectiveContextWindowPercent > 100 ||
+      !Array.isArray(levels) ||
+      levels.some(level => typeof level?.effort !== 'string' || !level.effort.trim())) {
     return null;
   }
 
   return {
     contextWindow,
-    maxContextWindow: positiveInteger(model.max_context_window, contextWindow),
-    effectiveContextWindowPercent: percent(
-      model.effective_context_window_percent,
-      DEFAULT_EFFECTIVE_CONTEXT_PERCENT
-    ),
-    reasoningEfforts: Array.isArray(model.supported_reasoning_levels)
-      ? model.supported_reasoning_levels
-          .map((entry) => String(entry?.effort || '').trim().toLowerCase())
-          .filter(Boolean)
-      : [],
+    maxContextWindow,
+    effectiveContextWindowPercent,
+    reasoningEfforts: levels.map(level => level.effort.trim().toLowerCase()),
     toolOutputTruncationPolicy: normalizedToolOutputTruncationPolicy(
       model.truncation_policy,
       DEFAULT_TOOL_OUTPUT_TRUNCATION_POLICY
     ),
   };
+}
+
+function catalogSelection(models, model) {
+  const matches = models?.filter(entry => entry?.slug === model);
+  if (!matches?.length) return null;
+  const capabilities = matches.length === 1 && normalizedCatalogModel(matches[0]);
+  return capabilities
+    ? { status: 'present', entry: matches[0], models, capabilities }
+    : { status: 'invalid', entry: null, models: null };
 }
 
 export function lookupCodexCatalogModel(command, cwd, model, env) {
@@ -207,12 +221,10 @@ export function lookupCodexCatalogModel(command, cwd, model, env) {
   // the selected model is absent, which keeps normal Claude startup off the
   // network while preserving support for remotely introduced models.
   const bundledCatalog = readCodexModelCatalog(command, cwd, env, true);
-  const bundled = bundledCatalog?.find((entry) => entry?.slug === model);
-  if (bundled) return { status: 'present', entry: bundled, models: bundledCatalog };
+  const bundled = catalogSelection(bundledCatalog, model);
+  if (bundled) return bundled;
   const onlineCatalog = readCodexModelCatalog(command, cwd, env, false);
-  const online = onlineCatalog?.find((entry) => entry?.slug === model);
-  if (online) return { status: 'present', entry: online, models: onlineCatalog };
-  return {
+  return catalogSelection(onlineCatalog, model) ?? {
     status: bundledCatalog !== null && onlineCatalog !== null ? 'absent' : 'unverified',
     entry: null, models: null,
   };
@@ -220,6 +232,9 @@ export function lookupCodexCatalogModel(command, cwd, model, env) {
 
 export function codexCatalogIssue(status, model) {
   if (status === 'present') return null;
+  if (status === 'invalid') {
+    return `Invalid or duplicate Codex catalog metadata for ${model}. Check codex debug models and update Codex.`;
+  }
   if (status === 'absent') {
     if (model === CODEX_MODEL_ALIASES.astra) {
       return `Neither Codex catalog lists ${model}. Update Codex and run claude-workflow doctor. ` +
@@ -231,8 +246,8 @@ export function codexCatalogIssue(status, model) {
 }
 
 function modelCapabilities(command, cwd, model, env) {
-  const { status: catalogStatus, entry } = lookupCodexCatalogModel(command, cwd, model, env);
-  const discovered = normalizedCatalogModel(entry);
+  const { status: catalogStatus, capabilities: discovered } =
+    lookupCodexCatalogModel(command, cwd, model, env);
   if (discovered) {
     return { ...discovered, catalogStatus, source: 'codex-catalog' };
   }
@@ -296,6 +311,7 @@ export function resolveCodexCapabilities({
 } = {}) {
   const normalizedModel = String(model || '').trim();
   const profile = normalizeCodexContextProfile(contextProfile);
+  const normalizedEffort = normalizeCodexReasoningEffort(reasoningEffort);
   const available = modelCapabilities(command, cwd, normalizedModel, env);
   const requested = positiveInteger(
     requestedContextWindow,
@@ -316,7 +332,6 @@ export function resolveCodexCapabilities({
       usableContextTokens - GATEWAY_OUTPUT_RESERVE_TOKENS
     )
   );
-  const normalizedEffort = String(reasoningEffort || '').trim().toLowerCase();
   const effortSupported = !normalizedEffort ? true : available.reasoningEfforts.length
     ? available.reasoningEfforts.includes(normalizedEffort) : null;
 

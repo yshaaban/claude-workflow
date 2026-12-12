@@ -9,10 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { unsafeWslInstallPaths } from '../../scripts/validate-local-install.mjs';
 import {
   CODEX_MODEL_ALIASES,
-  CODEX_REASONING_EFFORTS,
   assertWorkflowRunnerModel,
   codexCatalogIssue,
   lookupCodexCatalogModel,
+  normalizeCodexReasoningEffort,
   resolveConfiguredCodexCapabilities,
 } from '../gateway/codex-capabilities.js';
 import {
@@ -1005,6 +1005,7 @@ export function runConfigCommand(args, options = {}) {
   const selectsKimiMain = selectedMainPreset?.provider === 'kimi';
   const selectsQwenMain = selectedMainPreset?.provider === 'qwen';
   const selectsDeepSeekMain = selectedMainPreset?.provider === 'deepseek';
+  const selectsKeyedMain = selectsKimiMain || selectsQwenMain || selectsDeepSeekMain;
   const selectsCodexMain = selectedMainPreset?.provider === 'codex';
   if (parsed.reset && writeOptions.length > 0) {
     throw new Error('--reset cannot be combined with configuration values');
@@ -1032,6 +1033,10 @@ export function runConfigCommand(args, options = {}) {
       removals.add(key);
     }
   } else {
+    if (parsed.effort) {
+      parsed.effort = normalizeCodexReasoningEffort(parsed.effort);
+      if (!parsed.effort) throw new Error('--effort requires a value');
+    }
     const provisionalAgentModel = parsed.agents
       ? agentModel(parsed.agents)
       : null;
@@ -1055,10 +1060,8 @@ export function runConfigCommand(args, options = {}) {
         provisionalAgentModel;
     }
     if (parsed.effort) {
-      mutationPreviewEnv.ULTRATHINK_GATEWAY_CODEX_REASONING_EFFORT =
-        parsed.effort.toLowerCase();
-      mutationPreviewEnv.ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT =
-        parsed.effort.toLowerCase();
+      mutationPreviewEnv.ULTRATHINK_GATEWAY_CODEX_REASONING_EFFORT = parsed.effort;
+      mutationPreviewEnv.ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT = parsed.effort;
     }
     const configuredMainProvider = String(
       process.env.ULTRATHINK_GATEWAY_MAIN_PROVIDER ||
@@ -1074,23 +1077,18 @@ export function runConfigCommand(args, options = {}) {
           provisionalAgentModel;
       }
       if (parsed.effort) {
-        mutationPreviewEnv.ULTRATHINK_GATEWAY_MAIN_REASONING_EFFORT =
-          parsed.effort.toLowerCase();
+        mutationPreviewEnv.ULTRATHINK_GATEWAY_MAIN_REASONING_EFFORT = parsed.effort;
       }
     }
     if (selectedMainModel) {
       // Preview the proposed main route as well as the agent route. Otherwise
       // upgrading an old Fable-only passthrough configuration fails validation
       // before this command can restore its required native fallback targets.
-      // Kimi/Qwen presets must be configurable before their keys are stored.
+      // Keyed presets must be configurable before their keys are stored.
       // Their post-save guidance diagnoses provider setup; this preview only
       // needs the proposed Codex agent profile, not an authenticated main route.
-      const previewMainProvider = selectsKimiMain || selectsQwenMain
-        ? 'codex'
-        : selectedMainProvider;
-      const previewMainModel = selectsKimiMain || selectsQwenMain
-        ? 'codex'
-        : selectedMainModel;
+      const previewMainProvider = selectsKeyedMain ? 'codex' : selectedMainProvider;
+      const previewMainModel = selectsKeyedMain ? 'codex' : selectedMainModel;
       mutationPreviewEnv.ULTRATHINK_GATEWAY_MAIN_MODEL_ID = previewMainModel;
       mutationPreviewEnv.ULTRATHINK_GATEWAY_MAIN_PROVIDER = previewMainProvider;
       mutationPreviewEnv.ULTRATHINK_GATEWAY_MAIN_UPSTREAM_MODEL =
@@ -1105,7 +1103,7 @@ export function runConfigCommand(args, options = {}) {
           : 'none';
       mutationPreviewEnv.ULTRATHINK_GATEWAY_MAIN_REASONING_EFFORT =
         previewMainProvider === 'codex'
-          ? parsed.effort?.toLowerCase() ||
+          ? parsed.effort ||
             mutationPreviewEnv.ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT ||
             DEFAULT_SUBAGENT_REASONING_EFFORT
           : '';
@@ -1182,14 +1180,10 @@ export function runConfigCommand(args, options = {}) {
       }
     }
     if (parsed.effort) {
-      const effort = parsed.effort.toLowerCase();
-      if (!CODEX_REASONING_EFFORTS.includes(effort)) {
-        throw new Error(`unsupported reasoning effort ${parsed.effort}`);
-      }
-      updates.ULTRATHINK_GATEWAY_CODEX_REASONING_EFFORT = effort;
-      updates.ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT = effort;
+      updates.ULTRATHINK_GATEWAY_CODEX_REASONING_EFFORT = parsed.effort;
+      updates.ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT = parsed.effort;
       if (directCodexMainActive) {
-        updates.ULTRATHINK_GATEWAY_MAIN_REASONING_EFFORT = effort;
+        updates.ULTRATHINK_GATEWAY_MAIN_REASONING_EFFORT = parsed.effort;
       }
     }
     if (parsed.agents || parsed.effort) {
@@ -1260,7 +1254,7 @@ export function runConfigCommand(args, options = {}) {
     if (selectsDeepSeekMain && !loadGatewayConfig().deepseek.apiKey) {
       writeLine(stdout, 'Next: set DEEPSEEK_API_KEY in ~/.claude-workflow.env, then run claude-workflow setup.');
     }
-    if (selectsKimiMain || selectsQwenMain || selectsCodexMain || selectsDeepSeekMain) {
+    if (selectsKeyedMain || selectsCodexMain) {
       writeLine(
         stdout,
         'Next: start a new `claude-workflow` session. Custom models use documented per-session Claude Code settings.'
@@ -1277,15 +1271,21 @@ export function runConfigCommand(args, options = {}) {
 
 // Configuration can be viewed and repaired offline. Only a launch or a
 // readiness check needs the selected routes to be present in the catalog.
-export function checkWorkflowRoutes(summary) {
-  const issues = [...new Set([summary.main, summary.agents]
-    .filter(route => route.provider === 'codex')
-    .map(route => codexCatalogIssue(route.catalogStatus, route.upstreamModel || route.model))
-    .filter(Boolean))];
+export function checkWorkflowRoutes(summary, { allowUnverified = false } = {}) {
+  const issues = new Set();
+  const warnings = new Set();
+  for (const route of [summary.main, summary.agents]) {
+    if (route.provider !== 'codex') continue;
+    const issue = codexCatalogIssue(route.catalogStatus, route.upstreamModel || route.model);
+    if (!issue) continue;
+    if (allowUnverified && route.catalogStatus === 'unverified') warnings.add(issue);
+    else issues.add(issue);
+  }
   return {
-    ok: issues.length === 0,
+    ok: issues.size === 0,
     label: `Routing ${summary.main.name} main; ${summary.agents.name}/${summary.agents.effort} agents`,
-    ...(issues.length ? { detail: issues.join(' ') } : {}),
+    ...(issues.size ? { detail: [...issues].join(' ') } : {}),
+    ...(warnings.size ? { warning: [...warnings].join(' ') } : {}),
   };
 }
 
@@ -1477,8 +1477,8 @@ export function validateSharedSetup(env = process.env, cwd = process.cwd()) {
     );
   }
 
-  const { command: codexCommand } = codexLaunchPaths(env, cwd);
-  const callerCodex = findExecutable(codexCommand, env, cwd);
+  const { command: codexCommand, cwd: probeCwd } = codexLaunchPaths(env, cwd);
+  const callerCodex = findExecutable(codexCommand, env, probeCwd);
   const sharedCodex = findExecutable(codexCommand, env, sharedStateDirectory);
   let sameCodexExecutable = false;
   if (callerCodex && sharedCodex) {
@@ -1491,10 +1491,16 @@ export function validateSharedSetup(env = process.env, cwd = process.cwd()) {
   }
   if (!sameCodexExecutable) {
     throw new Error(
-      'shared setup must resolve the same Codex executable from the current ' +
+      'shared setup must resolve the same Codex executable from the Codex ' +
         'working directory and the managed state directory; set ' +
         'ULTRATHINK_GATEWAY_CODEX_COMMAND to an absolute executable path or ' +
         'remove cwd-relative PATH entries'
+    );
+  }
+  if (effectiveCodexHome(env, probeCwd) !== effectiveCodexHome(env, sharedStateDirectory)) {
+    throw new Error(
+      'shared setup would check a different Codex login than the daemon; ' +
+        'set CODEX_HOME to an absolute path or unset it'
     );
   }
   const traceDirectory = String(env.ULTRATHINK_GATEWAY_TRACE_DIR || '').trim();
@@ -1512,8 +1518,8 @@ export function validateSharedSetup(env = process.env, cwd = process.cwd()) {
   if (isWsl(env)) {
     for (const [label, candidate] of [
       ['Claude Workflow installation', GATEWAY_MANAGER],
-      ['Shared gateway state', env.CLAUDE_WORKFLOW_GATEWAY_STATE_DIR || ''],
-      ['Shared gateway env file', env.CLAUDE_WORKFLOW_GATEWAY_ENV_FILE || ''],
+      ['Shared gateway state', sharedStateDirectory],
+      ['Shared gateway env file', sharedEnvironmentFile],
       ['Shared gateway trace directory', traceDirectory],
     ]) {
       if (candidate && isWindowsMountedPath(resolveThroughExistingAncestor(candidate))) {

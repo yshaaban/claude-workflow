@@ -32,7 +32,7 @@ import {
   PREVIOUS_WORKFLOW_ENV_VALUE_PREFIX,
 } from '../utils/child-env.js';
 import { createGatewayServer } from '../gateway/server.js';
-import { resolveModelRoute } from '../gateway/model-routing.js';
+import { checkWorkflowPlatform, checkWorkflowRoutes, effectiveConfigurationSummary } from './onboarding.js';
 import {
   buildWorkflowClientEnv,
   buildWorkflowGatewayConfig,
@@ -513,24 +513,30 @@ function writeEnvFile(
 
 async function main() {
   const managedState = managedStateConfiguration();
+  // Direct starts and reconciliations can bypass setup. Check the actual
+  // daemon paths before any catalog discovery, not the caller's repository.
+  process.env.ULTRATHINK_GATEWAY_CODEX_CWD = managedState.stateDirectory;
+  const platform = checkWorkflowPlatform();
+  if (!platform.ok) throw new Error(`${platform.label}: ${platform.detail}`);
   if (!Object.hasOwn(process.env, 'ULTRATHINK_GATEWAY_TRACE_DIR')) {
     process.env.ULTRATHINK_GATEWAY_TRACE_DIR = path.join(
       managedState.stateDirectory,
       'gateway-trace'
     );
   }
-  const { config, mainModelId, rawSubagentModelId, subagentModelId, subagentRoute } =
-    buildWorkflowGatewayConfig({
-      port: daemonPort(),
-      host: '127.0.0.1',
-      dynamicToolsOnly: true,
-    });
-
-  resolveModelRoute(mainModelId, config);
-  resolveModelRoute(rawSubagentModelId, config);
-  if (subagentModelId !== rawSubagentModelId) {
-    resolveModelRoute(subagentModelId, config);
-  }
+  const workflow = buildWorkflowGatewayConfig({
+    port: daemonPort(),
+    host: '127.0.0.1',
+    dynamicToolsOnly: true,
+  });
+  const { config, mainModelId, rawSubagentModelId, subagentModelId, subagentRoute } = workflow;
+  // A transient discovery failure must not prevent non-Codex clients from
+  // using the daemon. Each isolated Codex connection still requires a catalog.
+  const routes = checkWorkflowRoutes(effectiveConfigurationSummary(process.env, workflow), {
+    allowUnverified: true,
+  });
+  if (!routes.ok) throw new Error(routes.detail);
+  if (routes.warning) log(routes.warning);
 
   const runtime = createGatewayServer(config);
 
