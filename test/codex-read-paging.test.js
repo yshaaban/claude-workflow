@@ -186,6 +186,90 @@ test('the final two lines of a 12,000-line file reach EOF without proving whole-
   assert.doesNotMatch(result.limitedToolResult.text, /are the complete file/u);
 });
 
+test('empty-file and beyond-EOF warnings survive live and replay without inventing source coverage', () => {
+  const empty = '<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>';
+  const beyond = '<system-reminder>Warning: the file exists but is shorter than the provided offset (12001). The file has 12000 lines.</system-reminder>';
+  const tail = { file_path: POSIX_PATH, offset: 12001, limit: 20 };
+  for (const [text, args, diagnostic] of [
+    [empty, { file_path: POSIX_PATH }, /empty file/u],
+    [beyond, tail, /offset 12001.*12000 lines/u],
+  ]) {
+    const live = prepare({ text, args }).limitedToolResult;
+    assert.match(live.text, diagnostic);
+    assert.doesNotMatch(live.text, /Retry Read|<system-reminder>|source_complete|reached_eof/u);
+    assert.equal(live.readCoverageVerified, false);
+    assert.equal(live.readPageMetadata, undefined);
+    const body = requestWithToolResult(text);
+    body.messages[0].content[0].input = args;
+    for (const mode of ['latest', 'transcript']) {
+      assert.ok(replay(body, { inputMaxTokens: 1000 }, mode).endsWith(live.text));
+    }
+    const reminder = '\n\n<system-reminder>\nAgent details\n</system-reminder>';
+    const annotated = prepare({ text: text + reminder, args }).limitedToolResult;
+    assert.ok(annotated.text.startsWith(live.text + '\n\n[Unverified tool annotation'));
+    assert.equal(annotated.readCoverageVerified, false);
+    for (const maxBytes of [0, 8, 40]) {
+      const small = prepare({ text, args, maxBytes }).limitedToolResult;
+      assert.ok(Buffer.byteLength(small.text) <= maxBytes);
+      assert.doesNotMatch(small.text, /\d/u, 'never cut through a line count');
+      assert.equal(small.readCoverageVerified, false);
+    }
+  }
+  for (const text of [
+    beyond.replace('12001', '12002'), beyond.replace('12000', '12001'), beyond + '\nOther text',
+    empty + '\n1\tambiguous', empty + '\n\n<system-reminder>\nmissing end',
+  ]) {
+    const invalid = prepare({ text, args: tail }).limitedToolResult;
+    assert.match(invalid.text, /not safe to page/u);
+    assert.equal(invalid.readCoverageVerified, false);
+  }
+  const conflict = prepare({ text: empty, systemMessages: [lineNotice(POSIX_PATH)] });
+  assert.match(conflict.limitedToolResult.text, /not safe to page/u);
+  const literal = prepare({ text: '1\t' + empty }).limitedToolResult;
+  assert.ok(literal.text.startsWith('1\t' + empty));
+  assert.equal(literal.readCoverageVerified, true);
+});
+
+test('following Read pagination recovers every line once across 12,000 lines and different byte ceilings', () => {
+  const lines = Array.from({ length: 12_000 }, (_, i) =>
+    `${i + 1}\t${i % 13 === 0 ? 'const source="a\u2028b\u2029c"; 🍍' : 'source ' + (i + 1) + ': αβ — UTF-8'}`
+  );
+  for (const maxBytes of [4096, 10_000, 36_000]) {
+    let seen = 0;
+    let limit = 2000;
+    while (seen < lines.length) {
+      const args = { file_path: POSIX_PATH, offset: seen + 1, limit };
+      const text = lines.slice(seen, seen + limit).join('\n');
+      const page = prepare({ text, args, maxBytes }).limitedToolResult;
+      assert.ok(page.readCoverageVerified);
+      assert.ok(Buffer.byteLength(page.text) <= maxBytes);
+      const meta = pageMetadata(page.text);
+      assert.equal(meta.covered_start, seen + 1);
+      assert.ok(meta.covered_end >= meta.covered_start && meta.covered_end <= lines.length);
+      const source = page.text.split('\n\n[Codex Read page metadata]')[0];
+      assert.equal(source, lines.slice(seen, meta.covered_end).join('\n'));
+      seen = meta.covered_end;
+      if (seen < lines.length) {
+        assert.equal(meta.next_offset, seen + 1);
+        assert.ok(Number.isSafeInteger(meta.next_limit) && meta.next_limit > 0);
+        limit = meta.next_limit;
+      }
+    }
+    assert.equal(seen, lines.length);
+  }
+});
+
+test('Unicode line and paragraph separators inside a numbered source record are literal text', () => {
+  const text = '1\tconst s = "a\u2028b\u2029c";\n2:return s;';
+  const live = prepare({ text }).limitedToolResult;
+  assert.ok(live.text.startsWith(text + '\n\n'));
+  assert.equal(live.readPageMetadata.covered_end, 2);
+  assert.equal(live.readPageMetadata.next_offset, 3);
+  for (const mode of ['latest', 'transcript']) {
+    assert.ok(replay(requestWithToolResult(text), { inputMaxTokens: 1000 }, mode).endsWith(live.text));
+  }
+});
+
 test('proof from an explicit limit requires all lines from 1 to EOF in the outgoing page', () => {
   const args = { file_path: POSIX_PATH, offset: 1, limit: 3 };
   const result = prepare({ text: '1\tfirst\n2\tlast', args });
@@ -370,6 +454,36 @@ function replay(body, codex, bootstrapMode) {
   );
   return session.prepareInitialTurnInput(body).text;
 }
+
+test('a tiny context budget never restores the whole tail or splits a surrogate pair', () => {
+  const body = { messages: [
+    ...Array.from({ length: 100 }, () => ({ role: 'user', content: 'a' })),
+    { role: 'user', content: '😀'.repeat(5_000) },
+  ] };
+  for (const mode of ['transcript', 'latest']) {
+    // At 41 tokens the transcript omission notice leaves just one character
+    // besides the truncation marker. No suffix fits in that case.
+    for (const inputMaxTokens of [41, 1, 16, 17, 18, 19, 20, 40, 42, 43, 44, 45]) {
+      const text = replay(body, { inputMaxTokens }, mode);
+      assert.ok(text.length <= 3 * inputMaxTokens, mode + ': ' + inputMaxTokens);
+      assert.doesNotMatch(text, /[\uD800-\uDFFF]/u, 'no unpaired surrogate in the outgoing text');
+    }
+  }
+});
+
+test('explicit input caps can narrow but never expand a known route budget', () => {
+  const body = { messages: [{ role: 'user', content: 'x'.repeat(12_000) }] };
+  for (const [inputMaxTokens, routeLimit, expected] of [
+    [2_000, 500, 500], [0, 500, 500], [200, 500, 200], [2_000, null, 2_000],
+  ]) {
+    const capabilities = routeLimit ? { model: 'fixture', inputBudgetTokens: routeLimit } : null;
+    for (const mode of ['latest', 'transcript']) {
+      const text = replay(body, { capabilities, inputMaxTokens }, mode);
+      assert.equal(text.length, 3 * expected);
+      assert.match(text, /content omitted/u);
+    }
+  }
+});
 
 test('live results and both rebuild modes bind Read notices to the same tool output', () => {
   const content = '1\tone\n2\ttwo';

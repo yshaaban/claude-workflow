@@ -68,6 +68,8 @@ Claude Workflow applies the following rules:
    forwarded. `reached_eof: true` means this page reached the last line.
    `source_complete: true` means this page contains **every** line, from line
    1 through EOF. Reading just the tail does not establish whole-file coverage.
+   An empty-file warning or an offset past EOF is a diagnostic, not a page
+   of verified source. Check the requested path and offset before retrying.
    If a rebuilt thread has less space, its coverage describes the shorter
    page it actually receives, not the original tool response.
 4. Claude's adjacent partial-view notice remains transient. It does not become

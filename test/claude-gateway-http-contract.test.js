@@ -965,6 +965,98 @@ test('a terminal Codex failure after tool delivery forbids automatic HTTP retry'
   }
 });
 
+test('a blocked downstream write cannot hold the gateway slot past its deadline', { timeout: 5000 }, async t => {
+  const config = {
+    ...loadGatewayConfig(), sharedSecret: GATEWAY_SECRET, maxConcurrentRequests: 1,
+    requestTimeoutMs: 100, anthropicPassthroughModels: [],
+    routeMap: { runner: { provider: 'codex', model: 'gpt-6.3-astra' } },
+  };
+  const app = createGatewayApp(config, {
+    async streamRequest(req, body, route, emit) {
+      await emit({ type: 'text_delta', text: 'x'.repeat(256 * 1024) });
+    },
+  });
+  const server = http.createServer((req, res) => {
+    // Simulate a consumer that never drains without depending on OS buffer sizes.
+    if (req.url === '/v1/messages') res.cork();
+    app(req, res);
+  });
+  const url = `http://127.0.0.1:${(await listen(server)).port}/v1/messages`;
+  t.after(() => closeServer(server));
+  const body = JSON.stringify({ model: 'runner', stream: true, messages: [{ role: 'user', content: 'hi' }] });
+  const first = rawPost(url, gatewayHeaders(), body).catch(error => error.code);
+  const closed = await first;
+  assert.ok(closed === 'ECONNRESET' || closed.aborted);
+  const second = await rawPost(url + '/count_tokens', gatewayHeaders(), body);
+  assert.equal(second.status, 200, second.body);
+});
+
+test('Chat routes validate the entire batch before returning any tool to Claude', async t => {
+  let reply;
+  const upstream = http.createServer(async (req, res) => {
+    const { stream } = JSON.parse(await readBody(req));
+    res.setHeader('content-type', stream ? 'text/event-stream' : 'application/json');
+    res.end(reply);
+  });
+  const baseUrl = `http://127.0.0.1:${(await listen(upstream)).port}/`;
+  t.after(() => closeServer(upstream));
+  const gateway = await startGateway(baseUrl, {
+    anthropicPassthroughModels: [],
+    qwen: { apiKey: UPSTREAM_SECRET, baseUrl },
+    deepseek: { apiKey: UPSTREAM_SECRET, baseUrl },
+    routeMap: {
+      qwen: { provider: 'qwen', model: 'qwen3.8-max' },
+      deepseek: { provider: 'deepseek', model: 'deepseek-flash' },
+    },
+  });
+  t.after(() => gateway.runtime.close());
+  const tool = { index: 0, id: 'a', type: 'function', function: { name: 'Edit', arguments: '{}' } };
+  const frame = (calls, finish_reason = 'tool_calls') =>
+    'data: ' + JSON.stringify({ choices: [{ delta: { tool_calls: calls }, finish_reason }] }) + '\n\n';
+  const done = 'data: [DONE]\n\n';
+  for (const model of ['qwen', 'deepseek']) {
+    const reject = async (data, stream = true, overrides = {}) => {
+      reply = data;
+      const response = await rawPost(gateway.url + '/v1/messages', gatewayHeaders(), JSON.stringify({
+        model, stream, max_tokens: 100, messages: [{ role: 'user', content: 'edit' }],
+        tools: ['Edit', 'Read'].map(name => ({ name, input_schema: { type: 'object' } })),
+        ...overrides,
+      }));
+      assert.match(response.body, /"type":"error"/u, model + ': ' + data);
+      assert.doesNotMatch(response.body, /"type":"tool_use"|event: message_stop/u);
+    };
+    await reject(frame([tool], null));
+    await reject(frame([tool]) + 'data: {"error":{"message":"failed"}}\n\n' + done);
+    await reject(frame([tool]) + 'event: error\ndata: {"message":"failed"}\n\n' + done);
+    await reject(frame([tool]) + frame([{ ...tool, id: 'b', index: 1 }]) + done);
+    await reject(frame([tool, { ...tool, id: 'b' }]) + done);
+    const complete = { ...tool, id: 'b', index: 1 };
+    await reject(frame([tool, complete], null) + frame([{ function: { arguments: ' ' } }]) + done);
+    for (const message of ['oops', { role: 'user', tool_calls: [tool] }, { reasoning_content: {} }]) {
+      await reject(JSON.stringify({ choices: [{ message, finish_reason: 'tool_calls' }] }), false);
+      await reject('data: ' + JSON.stringify({ choices: [{ delta: message, finish_reason: 'tool_calls' }] }) + '\n\n' + done);
+    }
+    for (const overrides of [
+      { tools: [] }, { tool_choice: { type: 'none' } },
+      { tool_choice: { type: 'auto', disable_parallel_tool_use: true } },
+    ]) {
+      const tool_calls = [tool, complete];
+      await reject(frame(tool_calls) + done, true, overrides);
+      await reject(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason: 'tool_calls' }] }), false, overrides);
+    }
+    for (const second of [
+      { ...complete, function: { name: 'Unadvertised', arguments: '{}' } },
+      { ...tool, index: 1 },
+      { ...tool, index: 1, id: 'b', function: { name: 'Read', arguments: '{' } },
+      { ...tool, index: 1, id: 'b', function: { name: 'Read', arguments: '[]' } },
+    ]) {
+      const tool_calls = [tool, second];
+      await reject(frame(tool_calls) + done);
+      await reject(JSON.stringify({ choices: [{ message: { tool_calls }, finish_reason: 'tool_calls' }] }), false);
+    }
+  }
+});
+
 test('generated streams keep Claude alive during quiet Codex and Chat turns', async (t) => {
   const upstream = http.createServer(async (req, res) => {
     await readBody(req);

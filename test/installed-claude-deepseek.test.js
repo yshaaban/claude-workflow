@@ -75,7 +75,7 @@ test('DeepSeek V4.1 through installed Claude Workflow: stream, tool execution, a
     await fsp.writeFile(path.join(bin, 'codex'),
       '#!/usr/bin/env node\n' +
       'if(process.argv.includes("--version")) console.log("codex-cli 0.171.0");\n' +
-      'else if(process.argv[2]==="debug" && process.argv[3]==="models") console.log(JSON.stringify({models:[{slug:"gpt-6.3-astra"}]}));\n' +
+      'else if(process.argv[2]==="debug" && process.argv[3]==="models") console.log(JSON.stringify({models:[{slug:"gpt-6.3-astra",context_window:272000,max_context_window:872000}]}));\n' +
       'else if(process.argv[2]==="login" && process.argv[3]==="status") console.log("Logged in using ChatGPT");\n' +
       'else process.exit(1);\n', { mode: 0o700 });
 

@@ -98,6 +98,13 @@ async function installFakeNativeTools(root) {
   await fsp.mkdir(bin);
   const claude = path.join(bin, 'claude');
   const codex = path.join(bin, 'codex');
+  const catalog = JSON.stringify({ models: ['gpt-6.3-astra', 'gpt-6.1-terra'].map(slug => ({
+    slug,
+    context_window: slug.endsWith('terra') ? 500000 : 272000,
+    max_context_window: 872000,
+    supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra',
+      ...(slug.endsWith('astra') ? ['persistent'] : [])].map(effort => ({ effort })),
+  })) });
   await fsp.writeFile(
     claude,
     [
@@ -121,8 +128,9 @@ async function installFakeNativeTools(root) {
       'if [ "${1:-}" = "--version" ]; then echo "codex-cli ${FAKE_CODEX_VERSION:-0.171.0}"; exit 0; fi',
       'if [ "${1:-} ${2:-}" = "debug models" ]; then',
       '  if [ "${FAKE_CATALOG_OFFLINE:-}" = 1 ]; then exit 1; fi',
-      '  if [ "${FAKE_LEGACY_ASTRA_ONLY:-}" = 1 ]; then echo \'{"models":[{"slug":"gpt-6.2-astra"}]}\'; exit 0; fi',
-      '  echo \'{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-6.1-terra"}]}\'; exit 0',
+      '  if [ -n "${FAKE_CATALOG_JSON:-}" ]; then echo "$FAKE_CATALOG_JSON"; exit 0; fi',
+      '  if [ "${FAKE_LEGACY_ASTRA_ONLY:-}" = 1 ]; then echo \'{"models":[{"slug":"gpt-6.2-astra","context_window":272000,"max_context_window":872000}]}\'; exit 0; fi',
+      `  echo '${catalog}'; exit 0`,
       'fi',
       'if [ "${1:-}" = "login" ] && [ "${2:-}" = "status" ]; then',
       '  if [ "${FAKE_CODEX_LOGGED_OUT:-}" = "1" ]; then echo "Not logged in"; exit 1; fi',
@@ -179,6 +187,57 @@ test('an older catalog requires explicit opt-in to the previous Astra generation
   assert.equal(runCli(['doctor', '--json'], { env }).status, 0);
   assert.equal(JSON.parse(runCli(['config', '--json'], { env }).stdout).agents.model, 'gpt-6.2-astra');
 });
+
+test('only a unique usable catalog entry can make a workflow ready', { skip: process.platform === 'win32' }, async t => {
+  const home = await temporaryDirectory(t, 'workflow-catalog-invalid-');
+  const bin = await installFakeNativeTools(home);
+  const slug = 'gpt-6.3-astra';
+  const row = { slug, context_window: 272000 };
+  const env = isolatedEnvironment(home, {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    FAKE_CATALOG_JSON: JSON.stringify({ models: [{ slug }] }),
+    FAKE_NATIVE_ENV_FILE: path.join(home, 'probes'),
+  });
+  const inspect = runCli(['config', '--json'], { env });
+  assert.equal(inspect.status, 0, inspect.stderr);
+  assert.equal(JSON.parse(inspect.stdout).agents.catalogStatus, 'invalid');
+  const probes = await fsp.readFile(env.FAKE_NATIVE_ENV_FILE, 'utf8');
+  assert.match(probes, /codex:debug models --bundled/u);
+  assert.doesNotMatch(probes, /codex:debug models\|/u);
+  for (const models of [[{ slug }], [row, row], [{ ...row, context_window: -1 }],
+    [{ ...row, max_context_window: 1 }], [{ ...row, effective_context_window_percent: 500 }],
+    [{ ...row, supported_reasoning_levels: [null] }]]) {
+    const report = runCli(['doctor', '--json'], { env: { ...env, FAKE_CATALOG_JSON: JSON.stringify({ models }) } });
+    assert.equal(report.status, 1, report.stderr);
+    assert.match(report.stdout, /Invalid or duplicate Codex catalog metadata for gpt-6\.3-astra/u);
+  }
+  const before = runCli(['run', 'must not launch'], { env });
+  assert.equal(before.status, 1);
+  assert.doesNotMatch(before.stderr, /gateway ready/u);
+  assert.match(before.stderr, /Invalid or duplicate Codex catalog metadata/u);
+  const compatible = runCli(['doctor', '--json'], { env: { ...env, FAKE_CATALOG_JSON: JSON.stringify({ models: [row] }) } });
+  assert.equal(compatible.status, 0, compatible.stdout);
+});
+
+test('an explicit effort must be serializable even when the catalog omits levels or advertises a new one',
+  { skip: process.platform === 'win32' }, async t => {
+    const home = await temporaryDirectory(t, 'workflow-unknown-effort-');
+    const bin = await installFakeNativeTools(home);
+    const env = isolatedEnvironment(home, { PATH: `${bin}${path.delimiter}${process.env.PATH}` });
+    const row = { slug: 'fixture', context_window: 250000 };
+    for (const model of [row, { ...row, supported_reasoning_levels: [{ effort: 'future' }] }]) {
+      const report = runCli(['doctor', '--json'], { env: {
+        ...env, FAKE_CATALOG_JSON: JSON.stringify({ models: [model] }),
+        ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: model.slug,
+        ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT: 'future',
+      } });
+      assert.equal(report.status, 1, report.stderr);
+      assert.match(report.stdout, /unsupported Codex reasoning effort future/u);
+    }
+    const invalid = runCli(['config', '--effort', 'future'], { env });
+    assert.equal(invalid.status, 1);
+    assert.equal(fs.existsSync(path.join(home, '.claude-workflow.env')), false);
+  });
 
 test('launch rejects unsupported Codex and unavailable effective routes before starting a session', { skip: process.platform === 'win32' }, async (t) => {
   const home = await temporaryDirectory(t, 'workflow-launch-preflight-');
@@ -245,6 +304,23 @@ test('DeepSeek preset selects V4.1 Flash, keeps agent defaults, and needs no Cla
   const doctor = runCli(['doctor', '--json'], { env });
   assert.equal(doctor.status, 0, doctor.stderr || doctor.stdout);
   assert.match(doctor.stdout, /deepseek-flash/u);
+});
+
+test('DeepSeek and a runner can be selected together before adding the key', { skip: process.platform === 'win32' }, async t => {
+  const home = await temporaryDirectory(t, 'workflow-deepseek-preconfigure-');
+  const bin = await installFakeNativeTools(home);
+  const env = isolatedEnvironment(home, { PATH: `${bin}${path.delimiter}${process.env.PATH}` });
+  const update = runCli(['config', '--main', 'deepseek', '--agents', 'astra', '--effort', 'medium'], { env });
+  assert.equal(update.status, 0, update.stderr);
+  assert.match(update.stdout, /Next: set DEEPSEEK_API_KEY/u);
+  const report = runCli(['doctor', '--json'], { env });
+  assert.equal(report.status, 1);
+  assert.match(report.stdout, /DEEPSEEK_API_KEY is missing/u);
+  const configured = runCli(['config', '--json'], { env: { ...env, DEEPSEEK_API_KEY: 'fixture' } });
+  const summary = JSON.parse(configured.stdout);
+  assert.equal(summary.main.provider, 'deepseek');
+  assert.equal(summary.agents.model, 'gpt-6.3-astra');
+  assert.equal(summary.agents.effort, 'medium');
 });
 
 test('configuration rewriting preserves unmanaged content and line endings', function () {
@@ -610,7 +686,7 @@ test(
     await fsp.mkdir(home);
     await fsp.mkdir(bin);
     await fsp.symlink(process.execPath, path.join(bin, 'claude'));
-    await fsp.writeFile(path.join(bin, 'codex'), `#!${process.execPath}\nconsole.log('{"models":[{"slug":"gpt-6.3-astra"}]}');\n`, { mode: 0o755 });
+    await fsp.writeFile(path.join(bin, 'codex'), `#!${process.execPath}\nconsole.log('{"models":[{"slug":"gpt-6.3-astra","context_window":272000}]}');\n`, { mode: 0o755 });
     const actions = [];
 
     runSetupCommand([], {
@@ -777,9 +853,51 @@ test(
     });
 
     assert.doesNotThrow(() => validateSharedSetup(env, caller));
+    const customCwd = path.join(caller, 'nested');
+    await fsp.mkdir(path.join(customCwd, 'missing-bin'), { recursive: true });
+    await fsp.copyFile(path.join(absoluteBin, 'codex'), path.join(customCwd, 'missing-bin', 'codex'));
+    assert.throws(() => validateSharedSetup({
+      ...env, ULTRATHINK_GATEWAY_CODEX_CWD: customCwd,
+    }, caller), /same Codex executable/u);
+    assert.throws(() => validateSharedSetup({
+      ...env, CODEX_HOME: './profile',
+    }, caller), /different Codex login.*CODEX_HOME/u);
+    assert.doesNotThrow(() => validateSharedSetup({
+      ...env, CODEX_HOME: path.join(home, 'profile'),
+    }, caller));
     assert.equal(fs.existsSync(stateDirectory), false);
   }
 );
+
+test('direct daemon start checks its actual paths and selected routes before publishing client state',
+  { skip: process.platform === 'win32' }, async t => {
+    const home = await temporaryDirectory(t, 'workflow-shared-preflight-');
+    const bin = await installFakeNativeTools(home);
+    const state = path.join(home, 'state');
+    await fsp.mkdir(state, { mode: 0o700 });
+    const probes = path.join(home, 'probes');
+    const env = isolatedEnvironment(home, {
+      PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+      CLAUDE_WORKFLOW_GATEWAY_STATE_DIR: state,
+      FAKE_NATIVE_ENV_FILE: probes,
+    });
+    const start = extra => spawnSync(process.execPath, [path.join(ROOT, 'js/cli/claude-workflow-daemon.js')], {
+      env: { ...env, ...extra }, cwd: state, encoding: 'utf8', timeout: 5000,
+    });
+    if (process.platform === 'linux') {
+      const unsafe = start({ WSL_DISTRO_NAME: 'Ubuntu', CODEX_HOME: '/mnt/c/Users/example' });
+      assert.equal(unsafe.status, 1, unsafe.stderr);
+      assert.match(unsafe.stderr, /Platform WSL.*Codex home/u);
+      assert.equal(fs.existsSync(probes), false);
+    }
+    const absent = start({ FAKE_LEGACY_ASTRA_ONLY: '1' });
+    assert.equal(absent.status, 1, absent.stderr);
+    assert.match(absent.stderr, /Neither Codex catalog lists/u);
+    const invalid = start({ FAKE_CATALOG_JSON: JSON.stringify({ models: [{ slug: 'gpt-6.3-astra' }] }) });
+    assert.equal(invalid.status, 1, invalid.stderr);
+    assert.match(invalid.stderr, /Invalid or duplicate Codex catalog metadata/u);
+    assert.equal(fs.existsSync(path.join(state, 'claude-workflow-gateway.env')), false);
+  });
 
 test(
   'shared setup schedules migration without requiring Bash or zsh as the active shell',

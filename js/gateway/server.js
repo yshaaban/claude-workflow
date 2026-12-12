@@ -8,9 +8,11 @@ import {
   estimateAnthropicInputTokens,
   formatAnthropicError,
   mapOpenAiFinishReason,
+  openAiAssistantChoice,
   openAiUsageToAnthropicUsage,
   translateAnthropicMessagesRequestWithOptions,
   translateOpenAiResponseToAnthropic,
+  validatedOpenAiToolUses,
 } from './anthropic-format.js';
 import { isGatewayLoopbackHost, loadGatewayConfig } from './config.js';
 import { assertWorkflowRunnerModel } from './codex-capabilities.js';
@@ -343,6 +345,11 @@ export function withAbortSignal(req, res, timeoutMs) {
 
   const timer = setTimeout(function abortOnTimeout() {
     abortOnce(timeoutError);
+    // Aborting fetch or the model does not unblock a ServerResponse waiting
+    // for drain. If even the error frame cannot be written, release the socket.
+    if (res.writableNeedDrain || (res.writableEnded && !res.writableFinished)) {
+      res.destroy();
+    }
   }, timeoutMs);
   timer.unref?.();
 
@@ -1215,36 +1222,31 @@ async function ensureTextBlockStarted(res, state) {
   state.textBlockStarted = true;
 }
 
-function bufferToolCallDelta(toolCallDeltas, toolCalls) {
-  for (const toolCall of toolCallDeltas) {
-    const index = toolCall.index ?? 0;
-    const existing = toolCalls.get(index) || {
-      id: toolCall.id || '',
-      name: '',
-      arguments: '',
-    };
-
-    if (toolCall.id) {
-      existing.id = toolCall.id;
+function bufferToolCallDelta(deltas, calls) {
+  if (!Array.isArray(deltas)) throw new GatewayError(502, 'api_error', 'Invalid Chat tool deltas');
+  const indexes = new Set();
+  for (const part of deltas) {
+    if (part?.index == null && (deltas.length > 1 || calls.size > 1 || (calls.size && !calls.has(0)))) {
+      throw new GatewayError(502, 'api_error', 'Missing index for parallel Chat tool delta');
     }
-    if (toolCall.function?.name) {
-      existing.name = toolCall.function.name;
+    const index = part?.index ?? 0;
+    if (!part || !Number.isSafeInteger(index) || index < 0 || indexes.has(index) ||
+        (part.type != null && part.type !== 'function')) {
+      throw new GatewayError(502, 'api_error', 'Ambiguous Chat tool delta');
     }
-    if (toolCall.function?.arguments) {
-      existing.arguments += toolCall.function.arguments;
+    indexes.add(index);
+    const call = calls.get(index) ?? { function: { arguments: '' } };
+    const name = part.function?.name;
+    const args = part.function?.arguments;
+    if ((part.id && call.id && part.id !== call.id) ||
+        (name && call.function.name && name !== call.function.name) ||
+        (args != null && typeof args !== 'string')) {
+      throw new GatewayError(502, 'api_error', 'Inconsistent Chat tool delta');
     }
-
-    toolCalls.set(index, existing);
-  }
-}
-
-function recordStreamingToolCallReasoning(state, translationOptions) {
-  if (!state.reasoningContent) {
-    return;
-  }
-
-  for (const toolCall of state.toolCalls.values()) {
-    translationOptions.recordToolCallReasoning?.(toolCall.id, state.reasoningContent);
+    if (part.id) call.id = part.id;
+    if (name) call.function.name = name;
+    call.function.arguments += args ?? '';
+    calls.set(index, call);
   }
 }
 
@@ -1260,75 +1262,15 @@ async function closeTextBlock(res, state) {
   state.textBlockIndex += 1;
 }
 
-async function flushToolUses(res, state) {
-  const sortedToolCalls = Array.from(state.toolCalls.entries()).sort(function sortByIndex(
-    left,
-    right
-  ) {
-    return left[0] - right[0];
+async function writeToolBlock(res, index, { id, name, input }) {
+  await writeSseEvent(res, 'content_block_start', {
+    type: 'content_block_start', index, content_block: { type: 'tool_use', id, name, input: {} },
   });
-
-  for (const [index, toolCall] of sortedToolCalls) {
-    let input = {};
-    if (toolCall.arguments) {
-      try {
-        input = JSON.parse(toolCall.arguments);
-      } catch (error) {
-        throw new GatewayError(
-          502,
-          'api_error',
-          `upstream returned invalid tool arguments for ${toolCall.name || toolCall.id || index}`
-        );
-      }
-    }
-
-    const contentIndex = state.textBlockIndex + index;
-    const serializedInput = JSON.stringify(input);
-    await writeSseEvent(res, 'content_block_start', {
-      type: 'content_block_start',
-      index: contentIndex,
-      content_block: {
-        type: 'tool_use',
-        id: toolCall.id || `toolu_${index}`,
-        name: toolCall.name || 'unknown_tool',
-        input: {},
-      },
-    });
-    await writeSseEvent(res, 'content_block_delta', {
-      type: 'content_block_delta',
-      index: contentIndex,
-      delta: {
-        type: 'input_json_delta',
-        partial_json: serializedInput,
-      },
-    });
-    await writeSseEvent(res, 'content_block_stop', {
-      type: 'content_block_stop',
-      index: contentIndex,
-    });
-  }
-}
-
-function assertOpenAiCompletion(route, finishReason) {
-  if (route.strictCompletion && !['stop', 'length', 'tool_calls'].includes(finishReason)) {
-    throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned an incomplete or unsuccessful completion (finish_reason: ${String(finishReason).slice(0, 80)})`);
-  }
-}
-
-function assertOpenAiToolCompletion(route, finishReason, tools) {
-  if (!route.strictCompletion) return;
-  assertOpenAiCompletion(route, finishReason);
-  if ((tools.length > 0) !== (finishReason === 'tool_calls')) {
-    throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned tool calls inconsistent with its finish reason`);
-  }
-  // Validate the entire batch before exposing any executable tool to Claude.
-  for (const tool of tools) {
-    let input;
-    try { input = JSON.parse(tool.arguments); } catch { /* Rejected below. */ }
-    if (!tool.id || !tool.name || !input || typeof input !== 'object' || Array.isArray(input)) {
-      throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned an incomplete tool call or invalid tool arguments`);
-    }
-  }
+  await writeSseEvent(res, 'content_block_delta', {
+    type: 'content_block_delta', index,
+    delta: { type: 'input_json_delta', partial_json: JSON.stringify(input ?? {}) },
+  });
+  await writeSseEvent(res, 'content_block_stop', { type: 'content_block_stop', index });
 }
 
 async function streamOpenAiAsAnthropic(req, res, config, route, signal, toolReasoningCache) {
@@ -1366,103 +1308,68 @@ async function streamOpenAiAsAnthropic(req, res, config, route, signal, toolReas
   const state = createStreamState(responseModelForRoute(config, route), `msg_${Date.now()}`);
   const decoder = new TextDecoder();
   let buffer = '';
+  let done = false;
 
   try {
-    for await (const chunk of upstream.body) {
+    readEvents: for await (const chunk of upstream.body) {
       buffer += decoder.decode(chunk, { stream: true });
       const events = buffer.split(/\r?\n\r?\n/u);
       buffer = events.pop() || '';
 
       for (const event of events) {
-        let dataLines = event
-          .split('\n')
-          .filter(function pickData(line) {
-            return line.startsWith(route.strictCompletion ? 'data:' : 'data: ');
-          })
-          .map(function stripPrefix(line) {
-            return line.slice('data:'.length).replace(/^ /u, '').replace(/\r$/u, '');
-          });
-        if (route.strictCompletion && dataLines.length) dataLines = [dataLines.join('\n')];
-
-        for (const dataLine of dataLines) {
-          if (dataLine === '[DONE]') {
-            assertOpenAiToolCompletion(route, state.finishReason, Array.from(state.toolCalls.values()));
-            await closeReasoningBlock(res, state);
-            await closeTextBlock(res, state);
-            await ensureTextBlockStartedNoText(res, state);
-            recordStreamingToolCallReasoning(state, translationOptions);
-            await flushToolUses(res, state);
-            await writeSseEvent(res, 'message_delta', {
-              type: 'message_delta',
-              delta: {
-                stop_reason: mapOpenAiFinishReason(state.finishReason),
-                stop_sequence: null,
-              },
-              usage: state.usage,
-            });
-            await writeSseEvent(res, 'message_stop', { type: 'message_stop' });
-            res.end();
-            return;
-          }
-
-          let payload = null;
-          try {
-            payload = JSON.parse(dataLine);
-          } catch {
-            if (route.strictCompletion) {
-              throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned malformed stream JSON`);
-            }
-            continue;
-          }
-          if (route.strictCompletion && (!payload || typeof payload !== 'object' || payload.error)) {
-            throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned an upstream stream error`);
-          }
-          if (!state.messageId && payload.id) {
-            state.messageId = payload.id;
-          }
-          if (payload.usage) {
-            state.usage = openAiUsageToAnthropicUsage(payload.usage);
-          }
-
-          const choice = payload.choices?.[0];
-          if (!choice) {
-            continue;
-          }
-          if (choice.finish_reason) {
-            assertOpenAiCompletion(route, choice.finish_reason);
-            state.finishReason = choice.finish_reason;
-          }
-          if (choice.delta?.reasoning_content) {
-            state.reasoningContent += choice.delta.reasoning_content;
-            if (translationOptions.emitReasoningContent) {
-              await ensureReasoningBlockStarted(res, state);
-              await writeSseEvent(res, 'content_block_delta', {
-                type: 'content_block_delta',
-                index: state.textBlockIndex,
-                delta: {
-                  type: 'thinking_delta',
-                  thinking: choice.delta.reasoning_content,
-                },
-              });
-            }
-          }
-
-          if (choice.delta?.content) {
-            await ensureTextBlockStarted(res, state);
+        const lines = event.split(/\r?\n/u);
+        if (lines.some(line => /^event:\s*error\s*$/u.test(line))) {
+          throw new GatewayError(502, 'api_error', 'Upstream returned a Chat stream error');
+        }
+        const dataLines = lines.filter(line => line.startsWith('data:'));
+        if (!dataLines.length) continue;
+        const dataLine = dataLines.map(line => line.slice(5).replace(/^ /u, '')).join('\n');
+        if (dataLine === '[DONE]') {
+          done = true;
+          break readEvents;
+        }
+        let payload;
+        try {
+          payload = JSON.parse(dataLine);
+        } catch {
+          throw new GatewayError(502, 'api_error', 'Upstream returned malformed Chat stream JSON');
+        }
+        const choice = openAiAssistantChoice(payload, true);
+        if (payload.usage) state.usage = openAiUsageToAnthropicUsage(payload.usage);
+        if (!choice) continue;
+        if (state.finishReason !== null) {
+          throw new GatewayError(502, 'api_error', 'Unexpected Chat choice after the finish reason');
+        }
+        state.finishReason = choice.finish_reason ?? null;
+        if (choice.delta?.reasoning_content) {
+          state.reasoningContent += choice.delta.reasoning_content;
+          if (translationOptions.emitReasoningContent) {
+            await ensureReasoningBlockStarted(res, state);
             await writeSseEvent(res, 'content_block_delta', {
               type: 'content_block_delta',
               index: state.textBlockIndex,
               delta: {
-                type: 'text_delta',
-                text: choice.delta.content,
+                type: 'thinking_delta',
+                thinking: choice.delta.reasoning_content,
               },
             });
           }
+        }
 
-          if (Array.isArray(choice.delta?.tool_calls)) {
-            await ensureTextBlockStartedNoText(res, state);
-            bufferToolCallDelta(choice.delta.tool_calls, state.toolCalls);
-          }
+        if (choice.delta?.content) {
+          await ensureTextBlockStarted(res, state);
+          await writeSseEvent(res, 'content_block_delta', {
+            type: 'content_block_delta',
+            index: state.textBlockIndex,
+            delta: {
+              type: 'text_delta',
+              text: choice.delta.content,
+            },
+          });
+        }
+
+        if (choice.delta?.tool_calls != null) {
+          bufferToolCallDelta(choice.delta.tool_calls, state.toolCalls);
         }
       }
     }
@@ -1472,14 +1379,18 @@ async function streamOpenAiAsAnthropic(req, res, config, route, signal, toolReas
     stopHeartbeat();
   }
 
-  if (route.strictCompletion) {
-    throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} stream ended before its [DONE] marker; the response is incomplete`);
+  if (!done && (route.strictCompletion || state.toolCalls.size || state.finishReason === 'tool_calls')) {
+    throw new GatewayError(502, 'api_error', 'Upstream stream ended before its [DONE] marker');
   }
+  const calls = Array.from(state.toolCalls.entries()).sort(([a], [b]) => a - b).map(([, call]) => call);
+  const tools = validatedOpenAiToolUses(state.finishReason, calls, req.body);
   await closeReasoningBlock(res, state);
   await closeTextBlock(res, state);
-  await ensureTextBlockStartedNoText(res, state);
-  recordStreamingToolCallReasoning(state, translationOptions);
-  await flushToolUses(res, state);
+  await ensureMessageStarted(res, state);
+  for (const tool of tools) {
+    translationOptions.recordToolCallReasoning?.(tool.id, state.reasoningContent);
+    await writeToolBlock(res, state.textBlockIndex++, tool);
+  }
   await writeSseEvent(res, 'message_delta', {
     type: 'message_delta',
     delta: {
@@ -1490,10 +1401,6 @@ async function streamOpenAiAsAnthropic(req, res, config, route, signal, toolReas
   });
   await writeSseEvent(res, 'message_stop', { type: 'message_stop' });
   res.end();
-}
-
-async function ensureTextBlockStartedNoText(res, state) {
-  await ensureMessageStarted(res, state);
 }
 
 function codexOutcomeTextBlocks(text) {
@@ -1592,7 +1499,7 @@ function handleCodexStream(req, res, config, codexSessions, route, signal, reque
     }
 
     emittedUsage = state.usage;
-    await ensureTextBlockStartedNoText(res, state);
+    await ensureMessageStarted(res, state);
     await writeSseEvent(res, 'message_delta', {
       type: 'message_delta',
       delta: {
@@ -1610,30 +1517,8 @@ function handleCodexStream(req, res, config, codexSessions, route, signal, reque
 
     state.usage = normalizeCodexUsage(usage);
     await closeTextBlock(res, state);
-    await ensureTextBlockStartedNoText(res, state);
-    const toolBlockIndex = state.textBlockIndex;
-    await writeSseEvent(res, 'content_block_start', {
-      type: 'content_block_start',
-      index: toolBlockIndex,
-      content_block: {
-        type: 'tool_use',
-        id: toolCall.id,
-        name: toolCall.name,
-        input: {},
-      },
-    });
-    await writeSseEvent(res, 'content_block_delta', {
-      type: 'content_block_delta',
-      index: toolBlockIndex,
-      delta: {
-        type: 'input_json_delta',
-        partial_json: JSON.stringify(toolCall.input || {}),
-      },
-    });
-    await writeSseEvent(res, 'content_block_stop', {
-      type: 'content_block_stop',
-      index: toolBlockIndex,
-    });
+    await ensureMessageStarted(res, state);
+    await writeToolBlock(res, state.textBlockIndex, toolCall);
     await writeUsageDelta(usage, 'tool_use');
     await writeSseEvent(res, 'message_stop', { type: 'message_stop' });
     res.end();
@@ -1648,7 +1533,7 @@ function handleCodexStream(req, res, config, codexSessions, route, signal, reque
 
     state.usage = normalizeCodexUsage(usage);
     await closeTextBlock(res, state);
-    await ensureTextBlockStartedNoText(res, state);
+    await ensureMessageStarted(res, state);
     await writeUsageDelta(usage, 'end_turn');
     await writeSseEvent(res, 'message_stop', { type: 'message_stop' });
     res.end();
@@ -1780,25 +1665,11 @@ async function handleOpenAiJson(req, res, config, route, signal, toolReasoningCa
     return;
   }
 
-  if (route.strictCompletion && (body?.error || !body?.choices?.[0]?.message)) {
-    throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned an invalid completion`);
-  }
-  assertOpenAiCompletion(route, body?.choices?.[0]?.finish_reason);
-  if (route.strictCompletion) {
-    const choice = body.choices[0];
-    const tools = choice.message.tool_calls;
-    if (tools !== undefined && tools !== null && !Array.isArray(tools)) {
-      throw new GatewayError(502, 'api_error', `${openAiCompatibleProviderLabel(route)} returned an invalid tool call list`);
-    }
-    assertOpenAiToolCompletion(route, choice.finish_reason, (tools || []).map((tool) => ({
-      id: tool?.id, name: tool?.function?.name, arguments: tool?.function?.arguments,
-    })));
-  }
   res.json(translateOpenAiResponseToAnthropic(
     body,
     responseModelForRoute(config, route),
     body?.id,
-    translationOptions
+    { ...translationOptions, request: req.body }
   ));
 }
 
@@ -2084,7 +1955,7 @@ export function createGatewayApp(config = loadGatewayConfig(), codexSessions = n
           }
         );
 
-        if (isClientAbortError(error) && (req.destroyed || res.destroyed)) {
+        if (res.destroyed || (isClientAbortError(error) && req.destroyed)) {
           return;
         }
 

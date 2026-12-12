@@ -224,6 +224,15 @@ test('app-server startup owns the snapshot, disables inherited context managemen
   assert.notEqual(snapshots[0], snapshots[1]);
 });
 
+test('a malformed or ambiguous selected catalog row never reaches app-server', POSIX_ONLY, async t => {
+  for (const models of [[{ slug: MODEL }], [CATALOG.models[0], CATALOG.models[0]]]) {
+    const f = await fixture(t, { bundled: { models }, online: CATALOG });
+    const instance = manager(t, f);
+    await assert.rejects(run(instance), /Invalid or duplicate Codex catalog metadata/);
+    assert.deepEqual(await f.calls(), [{ event: 'catalog', bundled: true }]);
+  }
+});
+
 test('failed app-server startup and obsolete versions clean their snapshots', POSIX_ONLY, async (t) => {
   for (const options of [{ failStartup: true }, { version: '0.170.0' }]) {
     const f = await fixture(t, options);

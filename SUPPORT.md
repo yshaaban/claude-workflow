@@ -140,7 +140,9 @@ relevant error. Never attach credentials or an unredacted gateway env file.
   experimental native tools, native patching, and code-mode wrappers. The
   installed catalog is cached by executable identity. Online catalog entries
   refresh after five minutes for new connections. Existing threads retain
-  their startup catalog. A missing or invalid catalog fails startup.
+  their startup catalog. Missing or invalid model entries block launch.
+  If discovery is unavailable, a directly started daemon logs a warning
+  and can serve other providers. Codex still requires a valid catalog.
 - Fable 5.2 thinking is bound to the preceding request prefix. The Anthropic
   route forwards it unchanged, including error responses. Start a new session
   when switching model families; forced tool selection is unsupported on Fable.
