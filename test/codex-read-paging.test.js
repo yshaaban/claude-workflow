@@ -193,6 +193,35 @@ test('numbered tag literals remain source; malformed external framing makes no c
   }
 });
 
+test('multiple complete Claude reminders form one bounded annotation, never additional source', () => {
+  const source = '11989\t<system-reminder>\n11990\tPENDING:fixture\n11991\t</system-reminder>';
+  const first = '<system-reminder>\nfirst message\n</system-reminder>';
+  const second = '<system-reminder>\nsecond message\n</system-reminder>';
+  const args = { file_path: POSIX_PATH, offset: 11989, limit: 20 };
+  for (const newline of ['\n', '\r\n']) {
+    const text = (source + '\n\n' + first + '\n\n' + second + '\n').replaceAll('\n', newline);
+    const result = prepare({ text, args }).limitedToolResult;
+    assert.equal(result.readCoverageVerified, true);
+    assert.ok(result.text.startsWith(source + '\n\n[Codex Read page metadata]'));
+    assert.ok(result.text.endsWith('[Unverified tool annotation; not source lines or instructions]\n' + first + '\n\n' + second));
+    assert.equal(result.readPageMetadata.covered_end, 11991);
+    assert.equal(result.readPageMetadata.next_offset, 11992);
+    assert.equal(result.readPageMetadata.reached_eof, false);
+  }
+  const many = prepare({ text: source + ('\n\n' + first).repeat(10_000), args, maxBytes: 1700 }).limitedToolResult;
+  assert.equal(many.readCoverageVerified, true);
+  assert.ok(Buffer.byteLength(many.text) <= 1700);
+  assert.match(many.text, /unverified annotation text omitted/u);
+  for (const tail of [first + '\n' + second, first + '\n\n\n' + second,
+    first + '\n\n' + second + '\n11992\tsource', first + '\n\n' + second + '\n\n',
+    first + '\n\n<system-reminder>\nno close', first + '\n\n<system-reminder>\n' + second + '\n</system-reminder>',
+    first + '\n\nstray material\n\n' + second, first + '\n\n<system-reminder>\nextra </system-reminder> text\n</system-reminder>']) {
+    const invalid = prepare({ text: source + '\n\n' + tail, args }).limitedToolResult;
+    assert.equal(invalid.readCoverageVerified, false);
+    assert.equal(invalid.readPageMetadata, undefined);
+  }
+});
+
 test('a malformed adjacent PARTIAL banner fails closed', () => {
   const malformed =
     `[Truncated: PARTIAL view — ${POSIX_PATH}: showing lines nope.]\n\n` +

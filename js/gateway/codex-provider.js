@@ -8,7 +8,7 @@ import {
   codexImageUrl, toolResultContentError, estimateCodexRequestTokens, referenceText,
   rejectCodexDocumentAttachment, renderCodexImage, turnImages,
 } from './codex-content.js';
-import { resolveConfiguredCodexCapabilities } from './codex-capabilities.js';
+import { CODEX_REASONING_EFFORTS, resolveConfiguredCodexCapabilities } from './codex-capabilities.js';
 import { createCodexToolCatalog } from './codex-tool-catalog.js';
 import {
   codexOutputSchema, pendingUserSteer, rejectCodexCompaction, rejectInlineToolChanges,
@@ -90,15 +90,6 @@ const NON_RESERVING_SELECTION_REASONS = new Set([
   'matching_tool_result',
   'boundary_replay',
   'routing_reservation_replay',
-]);
-const CODEX_REASONING_EFFORTS = new Set([
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
 ]);
 const CODEX_VERBOSITIES = new Set(['low', 'medium', 'high']);
 const CODEX_CONTEXT_DROP_RESET_FRACTION = 0.8;
@@ -1132,18 +1123,23 @@ function parseContiguousNumberedReadLines(text, expectedStart) {
 }
 
 function splitReadAnnotation(value) {
-  // Claude's coordinated-agent fallback can append one unnumbered reminder
-  // directly to the result string. A literal tag in the file is numbered,
-  // so it must stay in the source. Unknown or malformed framing fails closed.
+  // Claude may append several unnumbered reminders. Strip none unless the
+  // entire suffix is a sequence of complete, nonnested blocks. A numbered
+  // tag in a file is source, not an annotation delimiter.
   const text = value.replace(/\r\n/gu, '\n');
   const opening = '\n\n<system-reminder>\n';
   const closing = '\n</system-reminder>';
   const start = text.indexOf(opening);
-  if (start >= 0) {
-    const end = text.indexOf(closing, start + opening.length);
-    if (end >= 0 && !text.slice(start + opening.length, end).includes('<system-reminder>') &&
-        ['', '\n'].includes(text.slice(end + closing.length))) {
-      return { source: text.slice(0, start), annotation: text.slice(start + 2, end + closing.length) };
+  let cursor = start;
+  while (cursor >= 0 && text.startsWith(opening, cursor)) {
+    const bodyStart = cursor + opening.length;
+    const end = text.indexOf(closing, bodyStart);
+    if (end < 0) break;
+    const body = text.slice(bodyStart, end);
+    if (body.includes('<system-reminder>') || body.includes('</system-reminder>')) break;
+    cursor = end + closing.length;
+    if (cursor === text.length || (cursor === text.length - 1 && text[cursor] === '\n')) {
+      return { source: text.slice(0, start), annotation: text.slice(start + 2, cursor) };
     }
   }
   return { source: value, annotation: '' };
@@ -2522,7 +2518,7 @@ function mapReasoningEffort(reasoningEffort) {
   }
 
   const normalized = reasoningEffort.trim().toLowerCase();
-  if (!CODEX_REASONING_EFFORTS.has(normalized)) {
+  if (!CODEX_REASONING_EFFORTS.includes(normalized)) {
     return null;
   }
 
@@ -3597,6 +3593,9 @@ class CodexGatewaySession {
       ephemeral_thread: this.ephemeralThread,
       dynamic_tools_only: this.config.codex.dynamicToolsOnly === true,
       actual_model: this.actualModel,
+      // actual_model has a compatibility fallback. A verification probe must
+      // distinguish that fallback from what the upstream actually reported.
+      reported_model: result.model || null,
       thread_config: threadConfig,
     });
   }
@@ -3623,8 +3622,10 @@ class CodexGatewaySession {
     const tracer = this.scopedTracer(requestTracer);
     const contextWindow = this.knownModelContextWindow();
     const toolResultWindowMaxBytes = codexToolResultWindowMaxBytes(this.config);
+    const effort = mapReasoningEffort(this.route.reasoningEffort);
     traceLog(tracer, 'codex.turn.input_prepared', {
       thread_id: this.threadId,
+      reasoning_effort: effort,
       thread_exists: threadExists,
       summary: preparedInput.summary,
       context_tokens: this.latestContextTokens || 0,
@@ -3643,7 +3644,7 @@ class CodexGatewaySession {
     const result = await this.connection.request('turn/start', {
       threadId: this.threadId,
       input: images.input(preparedInput.text, latestUserContentBlocks(requestBody)),
-      effort: mapReasoningEffort(this.route.reasoningEffort),
+      effort,
       ...(outputSchema === null ? {} : { outputSchema }),
     });
 

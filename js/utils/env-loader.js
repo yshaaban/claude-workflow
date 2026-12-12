@@ -76,11 +76,16 @@ export function assertSafeUserEnvironmentFile(filePath) {
   return true;
 }
 
+// Capture the caller's choice before loading anything. A repository .env
+// cannot suppress a user's settings. This does not disable managed Claude
+// policy or change where either CLI looks for its native login.
+const skipUserEnv = isWorkflowEntrypoint() &&
+  TRUE_VALUES.has(String(process.env.CLAUDE_WORKFLOW_SKIP_USER_ENV || '').trim().toLowerCase());
 if (shouldLoadProjectEnv()) {
   dotenv.config();
 }
 
-for (const envFileName of ['.claude-workflow.env', '.ultrathink.env']) {
+for (const envFileName of skipUserEnv ? [] : ['.claude-workflow.env', '.ultrathink.env']) {
   const homeEnvPath = join(homedir(), envFileName);
   if (assertSafeUserEnvironmentFile(homeEnvPath)) {
     dotenv.config({ path: homeEnvPath });

@@ -63,20 +63,24 @@ function respondAsCoordinator(res, body, delegate, file, expectedModel, nativeEf
     responseFrame('message_stop', {}));
 }
 
-for (const { tier, search = false, coordinator, runnerEffort } of [
-  { tier: 'sol' }, { tier: 'astra' }, { tier: 'sol', search: true },
-  { tier: 'astra', coordinator: 'claude-fable-5-2' },
-  { tier: 'astra', coordinator: 'claude-opus-5-5', runnerEffort: 'low' },
-  { tier: 'astra', coordinator: 'claude-opus-5-5', runnerEffort: 'medium' },
+// Keep the expected alias target independent of the production alias table.
+// Direct profiles exercise literal pins; delegated profiles use real defaults
+// or persist the public "astra" selection before launching a fresh process.
+const astra = 'gpt-6.3-astra';
+for (const { model, search = false, coordinator, runnerEffort } of [
+  { model: 'gpt-6.2-sol' }, { model: 'gpt-6.2-astra' }, { model: astra },
+  { model: 'gpt-6.2-sol', search: true }, { model: astra, search: true },
+  { model: astra, coordinator: 'claude-fable-5-2' },
+  { model: astra, coordinator: 'claude-opus-5-5', runnerEffort: 'low' },
+  { model: astra, coordinator: 'claude-opus-5-5', runnerEffort: 'medium' },
 ]) {
   const nativeEffort = runnerEffort ? 'high' : null;
   test((coordinator ? coordinator + ' delegates Agent via both installed CLIs:' : 'both installed CLIs execute') +
-    ' Read, Edit and MCP via GPT-6.2 ' + tier + (runnerEffort ? '/' + runnerEffort : '') +
+    ' Read, Edit and MCP via ' + model + (runnerEffort ? '/' + runnerEffort : '') +
     (search ? ' with inherited deferred MCP settings' : ''),
     { skip: claude.skip || codex.skip, timeout: 45_000 }, async t => {
       const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-codex-tool-loop-'));
       t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 }));
-      const model = 'gpt-6.2-' + tier;
       const file = path.join(dir, 'large.txt');
       const marker = path.join(dir, 'mcp-calls');
       const fixtureHome = path.join(dir, 'profile');
@@ -182,7 +186,7 @@ for (const { tier, search = false, coordinator, runnerEffort } of [
       } else {
         Object.assign(env, { ULTRATHINK_GATEWAY_MAIN_PROVIDER: 'codex', ULTRATHINK_GATEWAY_CODEX_MODEL: model,
           ULTRATHINK_GATEWAY_ANTHROPIC_PASSTHROUGH_MODELS: 'none',
-          ...(tier === 'sol' ? { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-6.2-astra' } : {}) });
+          ...(model.endsWith('-sol') ? { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: astra } : {}) });
       }
       const mcpConfig = JSON.stringify({ mcpServers: { workflowfixture: { command: process.execPath, args: [mcp, marker] } } });
       let stdout;

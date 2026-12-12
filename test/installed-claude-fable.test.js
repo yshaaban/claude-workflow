@@ -27,12 +27,12 @@ function fakeCodexCommand(logPath) {
   return `#!/usr/bin/env node
 const fs = require('node:fs');
 const readline = require('node:readline');
-if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.171.0\\n'); process.exit(0); }
+if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.177.3\\n'); process.exit(0); }
 if (process.argv[2] === 'debug' && process.argv[3] === 'models') {
   process.stdout.write(JSON.stringify({ models: [{
-    slug: 'gpt-6.2-astra', display_name: 'GPT-6.2 Astra',
+    slug: 'gpt-6.3-astra', display_name: 'GPT-6.3 Astra',
     context_window: 272000, max_context_window: 872000,
-    supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].map(effort => ({ effort })),
+    supported_reasoning_levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'].map(effort => ({ effort })),
     experimental_supported_tools: ['send_user_message_async', 'clock'],
     supports_image_detail_original: true
   }] }));
@@ -44,7 +44,7 @@ const log = value => fs.appendFileSync(${JSON.stringify(logPath)}, JSON.stringif
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line);
   if (message.method === 'initialize') {
-    send({ id: message.id, result: { userAgent: 'claude_workflow_gateway/0.171.0' } });
+    send({ id: message.id, result: { userAgent: 'claude_workflow_gateway/0.177.3' } });
   } else if (message.method === 'config/read') {
     send({ id: message.id, result: { layers: [] } });
   } else if (message.method === 'thread/start') {
@@ -347,7 +347,7 @@ test('installed Claude keeps an explicitly Opus-pinned subagent at Codex max whi
     assert.match(JSON.stringify(resultBlock.content), /NATIVE_CODEX_AGENT_OK/u);
     const agentEvents = (await fsp.readFile(fixture.codexLog, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
     assert.deepEqual(agentEvents, [
-      { event: 'thread', model: 'gpt-6.2-astra' },
+      { event: 'thread', model: 'gpt-6.3-astra' },
       { event: 'turn', effort: 'max' },
     ]);
   });
@@ -389,6 +389,7 @@ test('installed Claude honors a native saved effort without adopting the Codex e
 for (const [codexEffort, claudeEffort, extra] of [
   ['max', 'xhigh', {}],
   ['ultra', 'high', {}],
+  ['persistent', 'medium', {}],
   ['minimal', 'low', { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-custom', ULTRATHINK_GATEWAY_CODEX_MODEL: 'gpt-custom' }],
 ]) {
   test(`installed Claude keeps native Fable ${claudeEffort} independent of Codex ${codexEffort}`,

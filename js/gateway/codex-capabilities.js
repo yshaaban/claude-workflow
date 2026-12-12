@@ -30,7 +30,7 @@ const KNOWN_TOOL_OUTPUT_TRUNCATION_POLICY = Object.freeze({
 // Each tier advances independently. Only aliases follow releases; literal IDs
 // in saved configuration continue to refer to that exact model.
 export const CODEX_MODEL_ALIASES = Object.freeze({
-  astra: 'gpt-6.2-astra',
+  astra: 'gpt-6.3-astra',
   terra: 'gpt-6.1-terra',
   luna: 'gpt-6-luna',
 });
@@ -39,13 +39,13 @@ export const CODEX_MODEL_ALIASES = Object.freeze({
 export function assertWorkflowRunnerModel(provider, upstreamModel) {
   if (provider !== 'codex' && provider !== 'openai') return;
   const model = String(upstreamModel ?? '').trim().toLowerCase();
-  const isGpt62 = /^(?:codex-)?gpt-6\.2(?!\d)/u.test(model);
-  if (!isGpt62 && model !== 'sol' && model !== 'codex-sol') return;
-  if (/^gpt-6\.2-astra(?:-\d{4}-\d{2}-\d{2})?$/u.test(model)) return;
+  const restrictedFamily = /^(?:codex-)?gpt-6\.[23](?!\d)/u.test(model);
+  if (!restrictedFamily && model !== 'sol' && model !== 'codex-sol') return;
+  if (/^gpt-6\.[23]-astra(?:-\d{4}-\d{2}-\d{2})?$/u.test(model)) return;
   throw new GatewayError(
     400,
     'invalid_request_error',
-    `GPT-6.2 workflow runners require gpt-6.2-astra; "${model}" cannot run as a delegated model. ` +
+    `GPT-6.2 and GPT-6.3 workflow runners require Astra; "${model}" cannot run as a delegated model. ` +
       'Run claude-workflow config --agents astra --effort low (or --effort medium). ' +
       'If a route-map override selects this model, update that override too.'
   );
@@ -54,6 +54,11 @@ export function assertWorkflowRunnerModel(provider, upstreamModel) {
 const XHIGH_EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh']);
 const MAX_EFFORTS = Object.freeze([...XHIGH_EFFORTS, 'max']);
 const ULTRA_EFFORTS = Object.freeze([...MAX_EFFORTS, 'ultra']);
+const PERSISTENT_EFFORTS = Object.freeze([...ULTRA_EFFORTS, 'persistent']);
+
+// Keep the CLI's accepted vocabulary and turn/start serialization in sync.
+// Each model's catalog further restricts these values.
+export const CODEX_REASONING_EFFORTS = Object.freeze(['minimal', ...PERSISTENT_EFFORTS]);
 
 function knownModel(contextWindow, reasoningEfforts = ULTRA_EFFORTS, maxContextWindow = 872_000) {
   return Object.freeze({
@@ -68,6 +73,7 @@ function knownModel(contextWindow, reasoningEfforts = ULTRA_EFFORTS, maxContextW
 // Offline defaults are keyed by literal ID, never by tier. A newly selected
 // alias must not inherit its predecessor's window or reasoning levels.
 const KNOWN_MODEL_CAPABILITIES = new Map([
+  ['gpt-6.3-astra', knownModel(272_000, PERSISTENT_EFFORTS)],
   ['gpt-6.2-astra', knownModel(272_000)],
   ['gpt-6.2-sol', knownModel(500_000)],
   ['gpt-6.1-terra', knownModel(500_000)],
@@ -215,6 +221,10 @@ export function lookupCodexCatalogModel(command, cwd, model, env) {
 export function codexCatalogIssue(status, model) {
   if (status === 'present') return null;
   if (status === 'absent') {
+    if (model === CODEX_MODEL_ALIASES.astra) {
+      return `Neither Codex catalog lists ${model}. Update Codex and run claude-workflow doctor. ` +
+        'To keep an older model, choose a listed Astra ID explicitly with claude-workflow config --agents <id>.';
+    }
     return `Neither Codex catalog lists ${model}. Check the model ID with codex debug models or select a different route.`;
   }
   return `Could not verify ${model} in the Codex catalog. Check codex debug models and retry.`;

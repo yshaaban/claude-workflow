@@ -121,7 +121,8 @@ async function installFakeNativeTools(root) {
       'if [ "${1:-}" = "--version" ]; then echo "codex-cli ${FAKE_CODEX_VERSION:-0.171.0}"; exit 0; fi',
       'if [ "${1:-} ${2:-}" = "debug models" ]; then',
       '  if [ "${FAKE_CATALOG_OFFLINE:-}" = 1 ]; then exit 1; fi',
-      '  echo \'{"models":[{"slug":"gpt-6.2-astra"},{"slug":"gpt-6.1-terra"}]}\'; exit 0',
+      '  if [ "${FAKE_LEGACY_ASTRA_ONLY:-}" = 1 ]; then echo \'{"models":[{"slug":"gpt-6.2-astra"}]}\'; exit 0; fi',
+      '  echo \'{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-6.1-terra"}]}\'; exit 0',
       'fi',
       'if [ "${1:-}" = "login" ] && [ "${2:-}" = "status" ]; then',
       '  if [ "${FAKE_CODEX_LOGGED_OUT:-}" = "1" ]; then echo "Not logged in"; exit 1; fi',
@@ -160,6 +161,23 @@ test('doctor distinguishes catalog absence from lookup failure without blocking 
     ULTRATHINK_GATEWAY_MAIN_UPSTREAM_MODEL: 'gpt-unknown-test' } });
   assert.notEqual(direct.status, 0);
   assert.match(direct.stdout, /Neither Codex catalog lists gpt-unknown-test/u);
+});
+
+test('an older catalog requires explicit opt-in to the previous Astra generation', { skip: process.platform === 'win32' }, async (t) => {
+  const home = await temporaryDirectory(t, 'workflow-previous-astra-');
+  const bin = await installFakeNativeTools(home);
+  const env = isolatedEnvironment(home, {
+    PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+    FAKE_LEGACY_ASTRA_ONLY: '1',
+  });
+  const report = runCli(['doctor', '--json'], { env });
+  assert.notEqual(report.status, 0);
+  assert.match(report.stdout, /Neither Codex catalog lists gpt-6\.3-astra\. Update Codex/u);
+  assert.equal(JSON.parse(runCli(['config', '--json'], { env }).stdout).agents.model, 'gpt-6.3-astra');
+  const pinned = runCli(['config', '--agents', 'gpt-6.2-astra'], { env });
+  assert.equal(pinned.status, 0, pinned.stderr);
+  assert.equal(runCli(['doctor', '--json'], { env }).status, 0);
+  assert.equal(JSON.parse(runCli(['config', '--json'], { env }).stdout).agents.model, 'gpt-6.2-astra');
 });
 
 test('DeepSeek preset selects V4.1 Flash, keeps agent defaults, and needs no Claude login', async (t) => {
@@ -532,7 +550,7 @@ test(
     await fsp.mkdir(home);
     await fsp.mkdir(bin);
     await fsp.symlink(process.execPath, path.join(bin, 'claude'));
-    await fsp.writeFile(path.join(bin, 'codex'), `#!${process.execPath}\nconsole.log('{"models":[{"slug":"gpt-6.2-astra"}]}');\n`, { mode: 0o755 });
+    await fsp.writeFile(path.join(bin, 'codex'), `#!${process.execPath}\nconsole.log('{"models":[{"slug":"gpt-6.3-astra"}]}');\n`, { mode: 0o755 });
     const actions = [];
 
     runSetupCommand([], {
@@ -1235,7 +1253,7 @@ test(
     const defaults = JSON.parse(initial.stdout);
     assert.equal(defaults.main.model, 'claude-fable-5-2');
     assert.equal(defaults.main.name, 'Fable 5.2');
-    assert.equal(defaults.agents.model, 'gpt-6.2-astra');
+    assert.equal(defaults.agents.model, 'gpt-6.3-astra');
     assert.equal(defaults.agents.displayModel, 'codex-astra');
     assert.equal(defaults.agents.name, 'Astra');
     assert.equal(defaults.agents.effort, 'max');
@@ -1246,12 +1264,13 @@ test(
     // previously selected generation, including an explicit future ID.
     for (const [alias, expected] of [
       ['terra', 'gpt-6.1-terra'],
-      ['astra', 'gpt-6.2-astra'],
+      ['astra', 'gpt-6.3-astra'],
+      ['gpt-6.2-astra', 'gpt-6.2-astra'],
       ['gpt-5.6-sol', 'gpt-5.6-sol'],
       ['luna', 'gpt-6-luna'],
       ['gpt-6-astra', 'gpt-6-astra'],
       ['gpt-9-custom', 'gpt-9-custom'],
-      ['ASTRA', 'gpt-6.2-astra'],
+      ['ASTRA', 'gpt-6.3-astra'],
       ['gpt-5.6-terra', 'gpt-5.6-terra'],
     ]) {
       const update = runCli(['config', '--agents', alias, '--effort', 'high'], { env });
@@ -1271,7 +1290,7 @@ test(
     assert.equal(reset.status, 0, reset.stderr);
     const restored = runCli(['config', '--json'], { env });
     assert.equal(restored.status, 0, restored.stderr);
-    assert.equal(JSON.parse(restored.stdout).agents.model, 'gpt-6.2-astra');
+    assert.equal(JSON.parse(restored.stdout).agents.model, 'gpt-6.3-astra');
   }
 );
 
@@ -1309,7 +1328,7 @@ test(
     assert.equal(show.status, 0, show.stderr);
     const effective = JSON.parse(show.stdout);
     assert.equal(effective.main.model, 'claude-fable-5-2');
-    assert.equal(effective.agents.model, 'gpt-6.2-astra');
+    assert.equal(effective.agents.model, 'gpt-6.3-astra');
     assert.equal(effective.agents.displayModel, 'codex-astra');
     assert.equal(effective.agents.effort, 'max');
 
@@ -1356,12 +1375,35 @@ test(
       assert.ok(content.includes(`ULTRATHINK_GATEWAY_MAIN_MODEL_ID=${model}\n`));
       assert.ok(content.includes(`ULTRATHINK_GATEWAY_MAIN_PROVIDER=${preset}\n`));
       assert.match(content, /^ULTRATHINK_GATEWAY_ANTHROPIC_PASSTHROUGH_MODELS=none$/mu);
-      assert.match(content, /^ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL=gpt-6\.2-astra$/mu);
+      assert.match(content, /^ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL=gpt-6\.3-astra$/mu);
       assert.match(content, /^ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT=max$/mu);
       assert.doesNotMatch(content, /API_KEY=/u);
     }
   }
 );
+
+test('Astra persistent round-trips for direct main and runners; incompatible pins fail atomically', async (t) => {
+  const home = await temporaryDirectory(t, 'claude-workflow-astra-persistent-');
+  const env = isolatedEnvironment(home, {
+    ULTRATHINK_GATEWAY_CODEX_COMMAND: '/definitely/missing/codex',
+  });
+  const config = (...args) => runCli(['config', ...(args.length ? args : ['--json'])], { env });
+  const initial = config('--main', 'codex', '--agents', 'astra', '--effort', 'persistent');
+  assert.equal(initial.status, 0, initial.stderr);
+  const current = JSON.parse(config().stdout);
+  assert.equal(current.agents.model, 'gpt-6.3-astra');
+  assert.equal(current.agents.effort, 'persistent');
+  assert.equal(current.main.target, 'codex:gpt-6.3-astra/persistent');
+  const configFile = path.join(home, '.claude-workflow.env');
+  const saved = await fsp.readFile(configFile, 'utf8');
+  const rejected = config('--agents', 'gpt-6.2-astra');
+  assert.notEqual(rejected.status, 0);
+  assert.match(rejected.stderr, /does not support Codex reasoning effort persistent/u);
+  assert.equal(await fsp.readFile(configFile, 'utf8'), saved);
+  const pinned = config('--agents', 'gpt-6.2-astra', '--effort', 'medium');
+  assert.equal(pinned.status, 0, pinned.stderr);
+  assert.equal(JSON.parse(config().stdout).main.target, 'codex:gpt-6.2-astra/medium');
+});
 
 test('an old GPT-6.2 Sol runner pin requires an explicit, atomic migration to Astra', async (t) => {
   const home = await temporaryDirectory(t, 'claude-workflow-runner-floor-');
@@ -1371,7 +1413,7 @@ test('an old GPT-6.2 Sol runner pin requires an explicit, atomic migration to As
     'ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL=gpt-6.2-sol\n# retain my other settings\n';
   await fsp.writeFile(configPath, previous, { mode: 0o600 });
   for (const args of [[], ['--effort', 'low'], ['--agents', 'sol'], ['--agents', 'GPT-6.2-SOL'],
-    ['--agents', 'gpt-6.2-sol-2026-11-01']]) {
+    ['--agents', 'gpt-6.2-sol-2026-11-01'], ['--agents', 'gpt-6.3-sol']]) {
     const rejected = runCli(['config', ...args], { env });
     assert.notEqual(rejected.status, 0);
     assert.match(rejected.stderr, /--agents astra --effort (?:low|medium)/u);
@@ -1383,7 +1425,7 @@ test('an old GPT-6.2 Sol runner pin requires an explicit, atomic migration to As
   assert.equal(result.status, 0, result.stderr);
   const { main, agents } = JSON.parse(result.stdout);
   assert.equal(main.model, 'claude-opus-5-5');
-  assert.equal(agents.model, 'gpt-6.2-astra');
+  assert.equal(agents.model, 'gpt-6.3-astra');
   assert.equal(agents.effort, 'medium');
   assert.match(await fsp.readFile(configPath, 'utf8'), /# retain my other settings/u);
 });
@@ -1405,7 +1447,7 @@ test(
     const configPath = path.join(home, '.claude-workflow.env');
     const content = await fsp.readFile(configPath, 'utf8');
     assert.match(content, /^ULTRATHINK_GATEWAY_MAIN_MODEL_ID=claude-fable-5-2$/mu);
-    assert.match(content, /ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL=gpt-6\.2-astra/u);
+    assert.match(content, /ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL=gpt-6\.3-astra/u);
     assert.match(content, /ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT=low/u);
     assert.match(content, /CLAUDE_WORKFLOW_SKIP_PERMISSIONS=false/u);
     assert.equal((await fsp.stat(configPath)).mode & 0o777, 0o600);
@@ -1413,7 +1455,7 @@ test(
     const show = runCli(['config'], { env });
     assert.equal(show.status, 0, show.stderr);
     assert.match(show.stdout, /Main\s+Fable 5\.2 -> anthropic \(claude-fable-5-2\)/u);
-    assert.match(show.stdout, /Agents\s+Astra -> codex \(gpt-6\.2-astra\)/u);
+    assert.match(show.stdout, /Agents\s+Astra -> codex \(gpt-6\.3-astra\)/u);
     assert.match(show.stdout, /Reasoning\s+low/u);
     assert.match(show.stdout, /Permissions\s+prompt/u);
 
@@ -2047,7 +2089,7 @@ test(
         {
           model: 'codex-astra',
           label: 'Codex Astra',
-          description: 'codex:gpt-6.2-astra/max through Claude Workflow',
+          description: 'codex:gpt-6.3-astra/max through Claude Workflow',
         },
       ],
       replaceBuiltInOptions: true,
@@ -2170,7 +2212,7 @@ test(
         {
           model: 'codex-astra',
           label: 'Codex Astra',
-          description: 'codex:gpt-6.2-astra/max through Claude Workflow',
+          description: 'codex:gpt-6.3-astra/max through Claude Workflow',
         },
       ],
       replaceBuiltInOptions: true,
@@ -2257,7 +2299,7 @@ test(
       'unset',
       'codex-astra',
       'Codex Astra',
-      'codex:gpt-6.2-astra/max through claude-workflow',
+      'codex:gpt-6.3-astra/max through claude-workflow',
       '1',
     ]);
     const privateSettings = JSON.parse(await fsp.readFile(settingsCapture, 'utf8'));
@@ -2271,7 +2313,7 @@ test(
         {
           model: 'codex-astra',
           label: 'Codex Astra',
-          description: 'codex:gpt-6.2-astra/max through Claude Workflow',
+          description: 'codex:gpt-6.3-astra/max through Claude Workflow',
         },
       ],
       replaceBuiltInOptions: true,

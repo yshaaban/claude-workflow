@@ -1106,7 +1106,7 @@ await runTest('gateway can make a configured frontier model the only Anthropic p
       assert.equal(frontierRoute.provider, 'anthropic');
       assert.equal(frontierRoute.upstreamModel, 'claude-fable-5');
       assert.equal(olderOpusRoute.provider, 'codex');
-      assert.equal(olderOpusRoute.upstreamModel, 'gpt-6.2-astra');
+      assert.equal(olderOpusRoute.upstreamModel, 'gpt-6.3-astra');
       ok('only the configured frontier model stays on Anthropic while older Claude ids route to Codex');
     }
   );
@@ -7672,11 +7672,11 @@ await runTest(
         defaultHealth.health.exposed_models.includes('claude-fable-5-2'),
         true
       );
-      assert.equal(defaultHealth.health.codex_target_model, 'gpt-6.2-astra');
+      assert.equal(defaultHealth.health.codex_target_model, 'gpt-6.3-astra');
       assert.equal(defaultHealth.health.codex_reasoning_effort, 'max');
       assert.match(
         modelDisplayName(defaultHealth, 'claude-sonnet-4-7') || '',
-        /Codex gpt-6\.2-astra/u
+        /Codex gpt-6\.3-astra/u
       );
       assert.equal(optedInHealth.health.display_routed_model, true);
       assert.equal(optedInHealth.subagentModel, 'codex-astra');

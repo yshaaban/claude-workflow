@@ -50,12 +50,14 @@ test('managed workflows check delegated message and token-count routes after res
   const upstreamUrl = `http://127.0.0.1:${address.port}/`;
   const options = {
     anthropicPassthroughModels: [],
-    codex: { enabled: true, model: 'gpt-6.2-astra', command: '/definitely/missing/codex' },
+    codex: { enabled: true, model: 'gpt-6.3-astra', command: '/definitely/missing/codex' },
     openai: { apiKey: UPSTREAM_SECRET, baseUrl: upstreamUrl, reasoningEffort: 'low' },
     routeMap: {
       'main-openai': { provider: 'openai', model: 'gpt-6.2-sol' },
       'codex-runner-*': { provider: 'codex', model: 'gpt-6.2-sol-2026-11-22' },
-      'astra-runner': { provider: 'openai', model: 'gpt-6.2-astra' },
+      'astra-runner': { provider: 'openai', model: 'gpt-6.3-astra' },
+      'pinned-runner': { provider: 'openai', model: 'gpt-6.2-astra' },
+      'non-astra-runner': { provider: 'codex', model: 'gpt-6.3-sol' },
     },
   };
   const managed = await startGateway(upstreamUrl, { ...options, workflowRunnerAstraFloor: true });
@@ -70,6 +72,7 @@ test('managed workflows check delegated message and token-count routes after res
     for (const [model, header] of [
       ['main-openai', 'x-claude-code-agent-id'],
       ['codex-runner-deep', 'x-claude-code-parent-agent-id'],
+      ['non-astra-runner', 'x-claude-code-agent-id'],
     ]) {
       const blocked = await post(managed, path, model, { [header]: 'child' });
       assert.equal(blocked.status, 400, blocked.body);
@@ -81,19 +84,22 @@ test('managed workflows check delegated message and token-count routes after res
   assert.deepEqual(received, []);
   const child = { 'x-claude-code-agent-id': 'child' };
   for (const [gateway, model, headers] of [
-    [managed, 'main-openai', {}], [managed, 'astra-runner', child], [standalone, 'main-openai', child],
+    [managed, 'main-openai', {}], [managed, 'astra-runner', child],
+    [managed, 'pinned-runner', child], [standalone, 'main-openai', child],
   ]) {
     for (const path of ['', '/count_tokens']) {
       const response = await post(gateway, path, model, headers);
       assert.equal(response.status, 200, response.body);
     }
   }
-  assert.deepEqual(received, ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.2-sol']);
+  assert.deepEqual(received, ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol']);
 });
 
-test('GPT-6.2 Chat routes omit sampling parameters and require Responses for tools', () => {
+test('GPT-6.2 and 6.3 Chat routes omit sampling parameters and require Responses for tools', () => {
   const text = { messages: [{ role: 'user', content: 'test' }], max_tokens: 128, temperature: 1, top_p: 0.5 };
-  for (const upstreamModel of ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.2-sol-2026-11-01']) {
+  for (const upstreamModel of [
+    'gpt-6.3-astra', 'gpt-6.3-astra-2026-12-12', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.2-sol-2026-11-01',
+  ]) {
     const route = { upstreamModel, provider: 'openai', reasoningEffort: 'max' };
     const translated = translateAnthropicMessagesRequest({ ...text, tool_choice: { type: 'none' } }, route);
     assert.equal(translated.model, upstreamModel);
@@ -106,7 +112,7 @@ test('GPT-6.2 Chat routes omit sampling parameters and require Responses for too
       { messages: [{ role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: 'ok' }] }] },
       { messages: [{ role: 'assistant', content: [{ type: 'tool_use', id: 't', name: 'Read', input: {} }] }] },
     ]) assert.throws(() => translateAnthropicMessagesRequest({ ...text, ...input }, route), /require Responses/u);
-    for (const reasoningEffort of ['none', 'minimal', 'ultra']) {
+    for (const reasoningEffort of ['none', 'minimal', 'ultra', 'persistent']) {
       assert.throws(() => translateAnthropicMessagesRequest(text, { ...route, reasoningEffort }), /effort must be/u);
     }
   }
@@ -893,7 +899,7 @@ test('a terminal Codex failure after tool delivery forbids automatic HTTP retry'
   config.sharedSecret = GATEWAY_SECRET;
   config.anthropicPassthroughModels = [];
   config.exposedModels = ['runner'];
-  config.routeMap = { runner: { provider: 'codex', model: 'gpt-6.2-astra' } };
+  config.routeMap = { runner: { provider: 'codex', model: 'gpt-6.3-astra' } };
   const fail = async () => {
     throw Object.assign(new GatewayError(429, 'rate_limit_error', 'Verify the pending tool effect.'), { retryable: false });
   };

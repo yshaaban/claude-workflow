@@ -13,7 +13,8 @@ described in [SECURITY.md](SECURITY.md), not in an issue.
 - Node.js 22 or newer recommended. Node 20 supports the gateway with a native
   Claude Code installation; the Claude Code npm package requires Node 22.
 - Claude Code 2.1.325 or newer.
-- Codex CLI 0.171.0 or newer.
+- Codex CLI 0.171.0 or newer. Use 0.177.3 or newer for a bundled GPT-6.3
+  Astra catalog entry.
 - macOS, Linux, or WSL 2. Shared mode requires Bash; historical shell cleanup
   supports Bash and zsh.
 - Codex account access to the configured model, with that model present in the
@@ -32,17 +33,17 @@ the Linux filesystem rather than `/mnt/...` paths or Windows executables.
 The configured Codex model must be available to your account. The gateway reads
 bundled metadata first and discovers online metadata only for missing models. This
 profile is shared by workflow agents and the direct Codex main route. If the
-default `gpt-6.2-astra` route is absent, run
-`claude-workflow config --agents <model-id>` with a full model ID available to
-your Codex workspace. The interactive Codex `/model` picker shows available
-choices.
+default `gpt-6.3-astra` route is absent, update Codex and rerun
+`claude-workflow doctor`. You can also pin a model available to your
+workspace, for example `claude-workflow config --agents gpt-6.2-astra --effort medium`.
+The interactive Codex `/model` picker shows available choices.
 
 Setup and doctor check both the configured Codex main (when selected) and
 the runner. They distinguish a model missing from the catalogs from a catalog
 they could not read. You can still save or repair configuration offline.
 Neither check sends a model request or verifies hosted entitlement.
 
-For GPT-6.2 runners, select Astra. If a saved Sol runner pin prevents startup,
+For GPT-6.2 and GPT-6.3 runners, select Astra. If a saved Sol runner pin prevents startup,
 run `claude-workflow config --agents astra --effort low` or choose `medium`.
 For a custom route map or exported environment override, change the effective
 agent target there too. Run `claude-workflow doctor` to check the result.

@@ -38,17 +38,17 @@ jobs:
       - run: npm run test:package
 
   upstream-compatibility:
-    name: Claude ${{ matrix.claude }} / Codex 0.171.0
+    name: Claude ${{ matrix.claude }} / Codex 0.177.3
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        claude: ['2.1.325', '2.1.330']
+        claude: ['2.1.325', '2.1.346']
     timeout-minutes: 15
     env:
       CLAUDE_WORKFLOW_REQUIRE_INSTALLED_CLIS: '1'
       CLAUDE_WORKFLOW_EXPECT_CLAUDE_VERSION: ${{ matrix.claude }}
-      CLAUDE_WORKFLOW_EXPECT_CODEX_VERSION: '0.171.0'
+      CLAUDE_WORKFLOW_EXPECT_CODEX_VERSION: '0.177.3'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -60,5 +60,5 @@ jobs:
         run: >-
           npm install --global --no-audit --no-fund
           @anthropic-ai/claude-code@${{ matrix.claude }}
-          @openai/codex@0.171.0
+          @openai/codex@0.177.3
       - run: npm run -s test:upstream-compatibility

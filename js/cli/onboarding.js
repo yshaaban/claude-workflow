@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { unsafeWslInstallPaths } from '../../scripts/validate-local-install.mjs';
 import {
   CODEX_MODEL_ALIASES,
+  CODEX_REASONING_EFFORTS,
   assertWorkflowRunnerModel,
   codexCatalogIssue,
   lookupCodexCatalogModel,
@@ -59,15 +60,6 @@ const CONFIG_LOCK_TIMEOUT_MS = 5_000;
 const CONFIG_LOCK_POLL_MS = 25;
 const CONFIG_FILE_NAME = '.claude-workflow.env';
 const SAFE_CONFIG_VALUE = /^[A-Za-z0-9._:/[\]-]+$/u;
-const REASONING_EFFORTS = new Set([
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
-  'ultra',
-]);
 const PERMISSION_MODES = new Set(['bypass', 'prompt']);
 const CONTEXT_PROFILES = new Set(['standard', 'long']);
 const MAIN_PRESETS = Object.freeze({
@@ -928,7 +920,7 @@ function configUsage() {
     '  --main <opus|fable|codex|kimi|k3|qwen|deepseek|anthropic-model-id>  Main route; deepseek selects V4.1 Flash',
     '  --agents <astra|terra|luna|id>  Shared Codex model for agents and direct main',
     '  --effort <level>              Codex effort, validated against the selected model catalog',
-    '                                For fast GPT-6.2 agents, use astra with low or medium effort.',
+    `                                astra selects ${CODEX_MODEL_ALIASES.astra}; use low or medium for speed.`,
     '  --context <standard|long>     Codex context profile; also sets the launch-wide shared compaction ceiling',
     '  --permissions <mode>          bypass or prompt',
     '  --reset                       Remove settings managed by this command',
@@ -1153,7 +1145,7 @@ export function runConfigCommand(args, options = {}) {
     }
     if (parsed.effort) {
       const effort = parsed.effort.toLowerCase();
-      if (!REASONING_EFFORTS.has(effort)) {
+      if (!CODEX_REASONING_EFFORTS.includes(effort)) {
         throw new Error(`unsupported reasoning effort ${parsed.effort}`);
       }
       updates.ULTRATHINK_GATEWAY_CODEX_REASONING_EFFORT = effort;

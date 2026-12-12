@@ -72,17 +72,20 @@ async function withEnvironment(values, callback) {
   }
 }
 
-test('the workflow runner floor only permits Astra in the GPT-6.2 family', () => {
+test('the workflow runner floor only permits Astra in the GPT-6.2 and GPT-6.3 families', () => {
   for (const provider of ['codex', 'openai']) {
     for (const model of [
-      'gpt-6.2-astra', 'gpt-6.2-astra-2026-11-22', 'gpt-6.1-sol',
-      'gpt-5.6-terra-2026-07-04', 'gpt-6.20-sol',
+      'gpt-6.3-astra', 'gpt-6.3-astra-2026-12-12', 'gpt-6.2-astra',
+      'gpt-6.2-astra-2026-11-22', 'gpt-6.1-sol', 'gpt-5.6-terra-2026-07-04',
+      'gpt-6.20-sol', 'gpt-6.30-sol',
     ]) {
       assert.doesNotThrow(() => assertWorkflowRunnerModel(provider, model));
     }
     for (const model of [
       'gpt-6.2', 'gpt-6.2-sol', 'gpt-6.2-sol-2026-11-22', 'gpt-6.2-terra',
       'gpt-6.2-astra-mini', 'gpt-6.2-astra-2026-11', 'sol', 'codex-sol',
+      'gpt-6.3', 'gpt-6.3-sol', 'codex-gpt-6.3-sol', 'gpt-6.3-astra-mini',
+      'gpt-6.3-astra-2026-12', 'GPT-6.3-SOL-2026-12-12',
     ]) {
       assert.throws(() => assertWorkflowRunnerModel(provider, model), {
         status: 400, type: 'invalid_request_error', message: /claude-workflow config --agents astra --effort low/,
@@ -97,6 +100,7 @@ test('managed workflow preflight checks the final runner, including overrides an
   const solRoute = JSON.stringify({ 'codex-*': { provider: 'codex', model: 'gpt-6.2-sol' } });
   for (const values of [
     { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-6.2-sol' },
+    { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-6.3-sol' },
     { ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'codex-sol' },
     { ULTRATHINK_GATEWAY_MAIN_PROVIDER: 'codex', ULTRATHINK_GATEWAY_CODEX_MODEL: 'gpt-6.2-sol' },
     { ULTRATHINK_GATEWAY_ROUTE_MAP_JSON: solRoute },
@@ -135,9 +139,9 @@ test('Codex Astra fallback exposes the app-server window, not the API marketing 
   ]) {
     const capability = resolveCodexCapabilities({
       command: '/definitely/missing/codex',
-      model: 'gpt-6.2-astra',
+      model: 'gpt-6.3-astra',
       contextProfile: profile,
-      reasoningEffort: 'ultra',
+      reasoningEffort: 'persistent',
       env: {},
     });
     assert.equal(capability.source, 'known-model');
@@ -145,7 +149,7 @@ test('Codex Astra fallback exposes the app-server window, not the API marketing 
     assert.equal(capability.usableContextTokens, usable);
     assert.equal(capability.autoCompactTokens, compact);
     assert.equal(capability.effortSupported, true);
-    assert.deepEqual(capability.reasoningEfforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+    assert.deepEqual(capability.reasoningEfforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
     assert.deepEqual(capability.toolOutputTruncationPolicy, { mode: 'tokens', limit: 10_000 });
   }
 });
@@ -174,6 +178,7 @@ test('Codex 5.6 long context resolves to the current app-server maximum', () => 
 
 test('offline model windows and reasoning match the released tier, including legacy pins', () => {
   for (const [model, standard, ultra] of [
+    ['gpt-6.3-astra', 272_000, true],
     ['gpt-6.2-astra', 272_000, true],
     ['gpt-6.2-sol', 500_000, true],
     ['gpt-6.1-terra', 500_000, true],
@@ -191,6 +196,7 @@ test('offline model windows and reasoning match the released tier, including leg
       assert.equal(cap.resolvedRawContextTokens, tokens, model);
       assert.equal(cap.usableContextTokens, tokens * 0.95, model);
       assert.equal(cap.effortSupported, ultra, model);
+      assert.equal(cap.reasoningEfforts.includes('persistent'), model === 'gpt-6.3-astra', model);
       assert.deepEqual(cap.toolOutputTruncationPolicy, { mode: 'tokens', limit: 10_000 }, model);
     }
   }
@@ -199,7 +205,7 @@ test('offline model windows and reasoning match the released tier, including leg
 test('Astra raw context requests are capped at the Codex maximum', () => {
   const capability = resolveCodexCapabilities({
     command: '/definitely/missing/codex',
-    model: 'gpt-6.2-astra',
+    model: 'gpt-6.3-astra',
     requestedContextWindow: 1_050_000,
     reasoningEffort: 'max',
     env: {},
@@ -574,7 +580,7 @@ test('workflow long context gives Claude the truthful Codex usable and compact w
       assert.equal(clientEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, 'Codex Astra');
       assert.equal(
         clientEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_DESCRIPTION,
-        'codex:gpt-6.2-astra/max through claude-workflow'
+        'codex:gpt-6.3-astra/max through claude-workflow'
       );
       assert.equal(
         clientEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_SUPPORTED_CAPABILITIES,
@@ -596,7 +602,7 @@ test('workflow long context gives Claude the truthful Codex usable and compact w
             {
               model: 'codex-astra',
               label: 'Codex Astra',
-              description: 'codex:gpt-6.2-astra/max through Claude Workflow',
+              description: 'codex:gpt-6.3-astra/max through Claude Workflow',
             },
           ],
           replaceBuiltInOptions: true,
@@ -830,11 +836,11 @@ test('workflow returns a fully resolved effective subagent route for partial ove
     () => {
       const workflow = buildWorkflowGatewayConfig();
       assert.equal(workflow.subagentRoute.provider, 'codex');
-      assert.equal(workflow.subagentRoute.upstreamModel, 'gpt-6.2-astra');
+      assert.equal(workflow.subagentRoute.upstreamModel, 'gpt-6.3-astra');
       assert.equal(workflow.subagentRoute.reasoningEffort, 'max');
       assert.equal(
         routeTargetSummary(workflow.subagentRoute),
-        'codex:gpt-6.2-astra/max'
+        'codex:gpt-6.3-astra/max'
       );
     }
   );

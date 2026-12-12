@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.0 - 2026-12-12
+
+- Use GPT-6.3 Astra for new installations and `--agents astra`. The Claude
+  model ID remains `codex-astra`. Upgrades keep existing pins; run
+  `claude-workflow config --agents astra` to switch.
+- Accept `--effort persistent` for compatible Codex routes. The default
+  remains `max`, independent of Claude's native effort.
+- Preserve the numbered source in a Claude Read followed by multiple complete
+  reminders. Reminder text remains untrusted and never proves file coverage.
+- Verify hosted Opus 5.5 delegation to GPT-6.3 Astra at low and medium effort
+  with `npm run test:hosted:delegation -- --run`. The normal test suite does
+  not use provider credits.
+
 ## 0.6.2 - 2026-11-22
 
 - Use the same Codex catalog settings when validating a route and when starting

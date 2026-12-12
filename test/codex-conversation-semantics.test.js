@@ -11,7 +11,7 @@ import { pendingUserSteer } from '../js/gateway/codex-conversation-semantics.js'
 import { installedCodexPolicy } from './helpers/installed-cli-policy.js';
 
 const session = { get: () => 'semantics-fixture' };
-const model = 'gpt-6.2-astra';
+const model = 'gpt-6.3-astra';
 const route = { requestedModel: 'codex-astra', upstreamModel: model, approvalPolicy: 'never', sandbox: 'read-only' };
 const opening = { model: route.requestedModel, messages: [{ role: 'user', content: 'Use Lookup, then answer.' }],
   tools: [{ name: 'Lookup', description: 'Return the fixture value.', input_schema: { type: 'object', properties: {} } }] };

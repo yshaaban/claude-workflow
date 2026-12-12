@@ -7,10 +7,12 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { CODEX_MODEL_ALIASES } from '../js/gateway/codex-capabilities.js';
 
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../js/cli/claude-workflow.js', import.meta.url));
-const models = ['gpt-6.2-sol', 'gpt-6.2-astra'];
+// Sol remains a direct-main compatibility check, never a delegated runner.
+const models = [CODEX_MODEL_ALIASES.astra, 'gpt-6.2-sol'];
 
 // Failure output can contain endpoint URLs, key hints, or full request text.
 // Report only categorical findings; never print raw subprocess output or traces.
@@ -45,7 +47,7 @@ async function verify(model) {
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1', CLAUDE_CODE_MAX_RETRIES: '0',
       ENABLE_TOOL_SEARCH: 'false', NO_PROXY: [env.NO_PROXY, env.no_proxy, '127.0.0.1', 'localhost'].filter(Boolean).join(','),
       ULTRATHINK_GATEWAY_MAIN_PROVIDER: 'codex', ULTRATHINK_GATEWAY_CODEX_MODEL: model,
-      ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: 'gpt-6.2-astra',
+      ULTRATHINK_GATEWAY_SUBAGENT_UPSTREAM_MODEL: CODEX_MODEL_ALIASES.astra,
       ULTRATHINK_GATEWAY_CODEX_REASONING_EFFORT: 'low', ULTRATHINK_GATEWAY_SUBAGENT_REASONING_EFFORT: 'low',
       ULTRATHINK_GATEWAY_ANTHROPIC_PASSTHROUGH_MODELS: 'none', ULTRATHINK_GATEWAY_TRACE_DIR: trace,
       ULTRATHINK_GATEWAY_REQUEST_TIMEOUT_MS: '60000',
@@ -55,13 +57,15 @@ async function verify(model) {
     let failure;
     let readSucceeded = false;
     try {
-      const { stdout } = await run(process.execPath, [cli, '--no-yolo', '--',
+      const command = run(process.execPath, [cli, '--no-yolo', '--',
         '--restricted', '--print', '--verbose', '--output-format', 'stream-json', '--no-session-persistence',
         '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', 'Read',
         '--allowedTools', 'Read', '--disable-slash-commands', '--max-turns', '3',
         '--system-prompt', 'Use the Read tool exactly once, with the full path in the prompt. Then output only the UUID it returned, without a line number, markdown or explanation.',
         'Read this file: ' + file + '\nWhat UUID does it contain?',
       ], { cwd, env, timeout: 90_000, maxBuffer: 1_048_576 });
+      command.child.stdin.end();
+      const { stdout } = await command;
       const stream = stdout.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
       result = stream.findLast(entry => entry.type === 'result');
       readSucceeded = stream.some(entry => entry.type === 'user' && entry.message?.content?.some?.(
@@ -71,11 +75,13 @@ async function verify(model) {
     }
     const events = (await fs.readFile(path.join(trace, 'gateway-trace.jsonl'), 'utf8').catch(() => ''))
       .split('\n').filter(Boolean).map(line => JSON.parse(line));
-    const thread = events.find(e => e.event === 'codex.thread.started');
+    const threads = events.filter(e => e.event === 'codex.thread.started');
+    const expectedThread = threads.length === 1 && threads[0].thread_source === 'user' &&
+      threads[0].reported_model === model && threads[0].actual_model === model;
     const calls = events.filter(e => e.event === 'codex.tool_call.pending');
     const continued = events.some(e => e.event === 'codex.tool_result.continued' && e.tool_name === 'Read');
     const matched = !result?.is_error && result?.result?.trim() === nonce;
-    if (!failure && matched && readSucceeded && thread?.actual_model === model && calls.length &&
+    if (!failure && matched && readSucceeded && expectedThread && calls.length &&
       calls.every(e => e.tool_name === 'Read') && continued &&
       !events.some(e => e.event === 'codex.model.rerouted')) {
       console.log('PASS ' + model + ': hosted model returned the nonce using Claude Read');
@@ -84,7 +90,7 @@ async function verify(model) {
     const reason = failureReason([failure?.stdout, failure?.stderr, result?.result, result?.subtype,
       ...events.map(e => e.error_message)].filter(Boolean).join('\n'), failure?.killed);
     console.error('FAIL ' + model + ': ' + reason + ' (expected thread: ' +
-      (thread?.actual_model === model) + ', Read calls: ' + calls.filter(e => e.tool_name === 'Read').length +
+      expectedThread + ', Read calls: ' + calls.filter(e => e.tool_name === 'Read').length +
       ', Read returned nonce: ' + readSucceeded + ', result continued: ' + continued + ', nonce matched: ' + matched + ')');
     return false;
   } finally {
@@ -92,10 +98,20 @@ async function verify(model) {
   }
 }
 
-if (process.argv.length !== 3 || process.argv[2] !== '--run') {
-  console.error('Usage: node scripts/verify-hosted-codex.mjs --run (uses real Codex authentication and usage)');
+const args = process.argv.slice(2);
+if (args[0] !== '--run' || !(args.length === 1 || (args.length === 2 && args[1] === '--astra-only'))) {
+  console.error('Usage: node scripts/verify-hosted-codex.mjs --run [--astra-only] (uses real Codex authentication and usage)');
   process.exitCode = 2;
 } else {
-  const results = await Promise.all(models.map(verify));
+  const selected = args[1] ? [CODEX_MODEL_ALIASES.astra] : models;
+  const results = await Promise.all(selected.map(async model => {
+    try {
+      return await verify(model);
+    } catch {
+      // Trace parsing and filesystem errors may include private data.
+      console.error('FAIL ' + model + ': unable to validate isolated run');
+      return false;
+    }
+  }));
   if (!results.every(Boolean)) process.exitCode = 1;
 }

@@ -20,15 +20,15 @@ Several independent limits apply to one review:
   numbered prefix no larger than 36,000 UTF-8 bytes. It adds machine-readable
   coverage metadata with the exact next 1-based offset. A malformed or
   mismatched notice produces no coverage claim.
-- The Codex CLI 0.171.0 bundled catalog declares a 10,000-token function-output policy.
+- Codex CLI 0.177.3 lists a 10,000-token tool-output limit for GPT-6.3 Astra.
   A single 12,000-line result can therefore be shortened independently of the
   overall context window.
 - A context window counts the complete conversation, including system
   instructions, tool schemas, prior turns, tool results, reasoning, and output
   headroom. The source or diff gets only part of that budget.
-- Codex CLI 0.171.0's bundled GPT-6.2 Astra model advertises a 272,000-token standard window and an
-  872,000-token maximum through the installed app-server catalog. Codex reserves
-  part of that window, leaving 258,400 usable tokens in `standard` mode or
+- The Codex CLI 0.177.3 catalog lists a 272,000-token standard window and an
+  872,000-token maximum for both GPT-6.3 Astra and GPT-6.2 Astra. Codex reserves
+  5% of that window, leaving 258,400 usable tokens in `standard` mode or
   828,400 in `long` mode. Claude Workflow uses `long` by default and passes the
   exact catalog values to both Codex and Claude Code; it does not claim a literal
   1,000,000-token Codex window.
@@ -74,6 +74,10 @@ Claude Workflow applies the following rules:
    a persistent Codex developer instruction or change thread identity. If a
    thread must be rebuilt after eviction or recovery, historical Read results
    pass through the same contiguous paging check before replay.
+   Claude can also append unnumbered reminder blocks to a Read result. A
+   complete sequence of these blocks is bounded and labeled as untrusted
+   annotation, never as file content or proof of EOF. An incomplete or
+   ambiguous tail makes no source-coverage claim.
 5. The routed agent receives guidance to inventory large diffs, index hunks,
    inspect bounded ranges, and report gaps.
 6. A shared daemon records its loaded revision. `start` or `reconcile` replaces

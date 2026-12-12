@@ -223,7 +223,17 @@ test(
     );
     assert.equal(dynamicToolCall.properties?.arguments, true);
     const dynamicToolResponse = await readJson(jsonDir, 'DynamicToolCallResponse.json');
-    assertRequired(dynamicToolResponse, ['contentItems', 'success'], 'item/tool/call response');
+    // Newer servers also accept structuredContent and errorMessage. Check the
+    // reachable contentItems branch the gateway sends, not an unused definition.
+    const contentReply = (dynamicToolResponse.anyOf ?? [dynamicToolResponse])
+      .map((branch) => branch.$ref?.startsWith('#/definitions/')
+        ? dynamicToolResponse.definitions?.[branch.$ref.slice('#/definitions/'.length)]
+        : branch)
+      .find((branch) => branch?.properties?.contentItems);
+    assert.ok(contentReply, 'item/tool/call must accept a contentItems response');
+    assertRequired(contentReply, ['contentItems', 'success'], 'item/tool/call response');
+    assert.equal(contentReply.properties.success?.type, 'boolean');
+    assert.equal(contentReply.properties.contentItems.items?.$ref, '#/definitions/DynamicToolCallOutputContentItem');
     assert.ok(
       taggedVariant(
         dynamicToolResponse.definitions?.DynamicToolCallOutputContentItem,
@@ -377,11 +387,9 @@ test(
       true,
       'the selected model default effort must be advertised as supported'
     );
-    assert.equal(
-      supportedEfforts.has('max'),
-      true,
-      'the selected workflow model must support the configured max effort'
-    );
+    for (const effort of ['low', 'medium', 'max', 'persistent']) {
+      assert.ok(supportedEfforts.has(effort), `${selectedModel.slug} must support ${effort} effort`);
+    }
 
     if (CODEX_PROBE.version) {
       t.diagnostic(`validated ${CODEX_PROBE.version} (${selectedModel.slug})`);
@@ -477,10 +485,12 @@ test('installed Codex releases interrupted threads across repeated cancellations
     }
   });
 
-const isolatedCases = ['gpt-6.2-astra', 'gpt-6.2-sol'].flatMap((model) =>
-  ['main', 'subagent'].map((threadKind) => ({ model, threadKind })));
-for (const { model, threadKind } of isolatedCases) test(
-  `installed Codex app-server exposes only Claude dynamic tools (${model}, ${threadKind})`,
+const isolatedCases = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol'].flatMap((model) =>
+  ['main', 'subagent'].map((threadKind) => ({
+    model, threadKind, reasoningEffort: model === 'gpt-6.3-astra' && threadKind === 'subagent' ? 'persistent' : 'max',
+  })));
+for (const { model, threadKind, reasoningEffort } of isolatedCases) test(
+  `installed Codex app-server exposes only Claude dynamic tools (${model}, ${threadKind}, ${reasoningEffort})`,
   { skip: CODEX_SKIP },
   async function installedCodexDynamicToolIsolation(t) {
     const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-installed-isolation-'));
@@ -699,7 +709,7 @@ for (const { model, threadKind } of isolatedCases) test(
           {
             approvalPolicy: 'never',
             provider: 'codex',
-            reasoningEffort: 'max',
+            reasoningEffort,
             requestedModel: 'claude-isolation-contract',
             sandbox: 'workspace-write',
             upstreamModel: model,
@@ -716,6 +726,15 @@ for (const { model, threadKind } of isolatedCases) test(
       assert.equal(upstreamRequest.method, 'POST');
       assert.match(String(upstreamRequest.url || ''), /\/responses(?:\?|$)/u);
       assert.equal(payload.model, model);
+      if (reasoningEffort === 'persistent') {
+        // Codex keeps "persistent" on the turn. Its native Responses API
+        // alias is "disabled" (protocol/src/openai_models/reasoning_effort.rs).
+        const metadata = JSON.parse(payload.client_metadata?.['x-codex-turn-metadata'] ?? '{}');
+        assert.equal(metadata.reasoning_effort, reasoningEffort);
+        assert.equal(payload.reasoning?.effort, 'disabled');
+      } else {
+        assert.equal(payload.reasoning?.effort, reasoningEffort);
+      }
       assert.equal(payload.tool_choice, 'auto');
       const user = payload.input.find((item) => item.role === 'user' &&
         item.content.some((part) => part.text?.includes('BEFORE_INLINE_IMAGE')));

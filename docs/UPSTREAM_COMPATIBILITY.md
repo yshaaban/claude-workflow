@@ -8,25 +8,29 @@ agent returns. That turn is Claude deciding what to do next.
 
 ## Supported baseline
 
-Use Claude Code 2.1.325 or newer and Codex CLI 0.171.0 or newer. Required CI
-tests Claude Code 2.1.325 and 2.1.330 with Codex 0.171.0. A daily canary runs the same contracts
+Use Claude Code 2.1.325 or newer. Codex CLI 0.177.3 includes GPT-6.3 Astra
+in its bundled catalog. The runtime minimum is 0.171.0 for compatible routes.
+Required CI tests Claude Code 2.1.325 and 2.1.346 with Codex 0.177.3.
+A daily canary runs the same contracts
 against the latest releases. Neither test grants access to a model.
 
 | Setting | Current selection |
 | --- | --- |
 | Main coordinator | Anthropic `claude-fable-5-2` |
 | `--main opus` | Anthropic `claude-opus-5-5` |
-| `--agents astra` (default) | `gpt-6.2-astra`, exposed as `codex-astra` |
+| `--agents astra` (default) | `gpt-6.3-astra`, exposed as `codex-astra` |
 | `--agents terra` | `gpt-6.1-terra` |
 | `--agents luna` | `gpt-6-luna` |
 
-Full model IDs are exact pins. To move an existing installation to the new
-default, run `claude-workflow config --main fable --agents astra --effort max --context long`,
-then `claude-workflow setup` and start a new session.
+Upgrades preserve saved model IDs, including `gpt-6.2-astra`. To select
+GPT-6.3 Astra without changing your coordinator, effort, or context profile,
+run `claude-workflow config --agents astra`, then `claude-workflow setup` and
+start a new session. The command saves the exact ID. It also selects the model
+for a direct Codex main session.
 
 For Opus 5.5 orchestration, run `claude-workflow config --main opus --agents astra --effort medium`.
-Choose `low` for less runner reasoning without changing models. The gateway
-rejects a GPT-6.2 Sol runner instead of changing its model silently. A direct
+Choose `low` for less runner reasoning without changing models. For GPT-6.2
+and GPT-6.3, only Astra can run delegated tasks. A direct
 Codex main route can still use `gpt-6.2-sol` with a separate Astra runner.
 This check governs the model the gateway requests. It does not override
 provider-side safety routing.
@@ -35,24 +39,35 @@ provider-side safety routing.
 
 Claude Workflow reads context and supported effort from the installed Codex
 catalog. It requests the raw context on thread creation and exposes the usable
-window to Claude. Codex 0.171.0 reports these values:
+window to Claude. The bundled Codex 0.177.3 catalog reports these values:
 
 | Model and profile | Raw context | Usable | Proactive compaction |
 | --- | ---: | ---: | ---: |
-| GPT-6.2 Astra, standard | 272,000 | 258,400 | 244,800 |
+| GPT-6.3 or GPT-6.2 Astra, standard | 272,000 | 258,400 | 244,800 |
 | GPT-6.2 Sol direct main, standard | 500,000 | 475,000 | 450,000 |
-| Either model, long (default) | 872,000 | 828,400 | 784,800 |
+| All three models, long (default) | 872,000 | 828,400 | 784,800 |
 
 A raw override is clamped to the selected model's maximum. A `[1m]` suffix
 does not change that limit. An individual tool result has a separate size
 limit. For a large review, use [bounded reads and diff hunks](LARGE_FILES_AND_DIFFS.md).
 
-The [OpenAI API model](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
-has a different context ceiling. Use the [Codex catalog for your installed release](https://github.com/openai/codex/blob/rust-v0.171.0/codex-rs/models-manager/models.json)
-or run `codex debug models --bundled` for app-server values. The catalog also
-governs whether a Codex route accepts `ultra`. Direct OpenAI Chat Completions
-supports text requests through `max`. For GPT-6.2 tool calls, select the
-`codex` provider, which uses Responses. See the [GPT-6.2 migration guide](https://developers.openai.com/api/docs/guides/latest-model#migration-quickstart).
+Check `codex debug models --bundled` for the installed catalog. If the model
+is missing, Workflow also checks the online catalog (`codex debug models`).
+If neither lists GPT-6.3 Astra, update Codex or select an available model,
+for example `claude-workflow config --agents gpt-6.2-astra --effort medium`.
+Catalog presence does not guarantee hosted access.
+
+## Codex effort
+
+GPT-6.3 Astra on Codex 0.177.3 lists `low`, `medium`, `high`, `xhigh`, `max`,
+`ultra`, and `persistent`. Workflow defaults to `max`. GPT-6.2 Astra tops
+out at `ultra`. For Claude tools, use the `codex` provider and its app-server,
+not a direct OpenAI Chat Completions route.
+
+`persistent` is a Codex mode for longer tasks, not a higher reasoning budget.
+Workflow passes it to `turn/start`. [Codex 0.177.3](https://github.com/openai/codex/blob/58a34cdec07973026e933ce8ee6d436df11d22b9/codex-rs/protocol/src/openai_models/reasoning_effort.rs#L36)
+records `persistent` in the turn metadata and sends `disabled` as the Responses
+effort. The gateway's timeouts still apply, and closing the session stops work.
 
 ## Native effort and Ultracode
 
@@ -80,7 +95,7 @@ Codex does not accept a whole PDF as a dynamic tool result. Request a bounded
 page range so Read can return page images. The gateway does not fetch URLs or
 claim to have read an attachment that Codex cannot receive.
 
-Codex 0.171 accepts dynamic tool definitions only at thread creation. On a
+Workflow registers dynamic tools when it creates a Codex thread. On a
 Codex-enabled launch, Workflow asks Claude to connect its MCP servers and send
 their schemas up front. This uses more context when many servers are enabled,
 but tools remain callable throughout the turn. Disable unneeded servers in
@@ -154,6 +169,41 @@ These tests use real CLIs and controlled provider responses. They test protocol
 compatibility without sending project files or using provider credits. They do
 not benchmark model quality or prove that an account is entitled to a model.
 The [DeepSeek live verification harness](DEEPSEEK.md#verification) is optional.
-To check actual account access for both GPT-6.2 models, run
-`node scripts/verify-hosted-codex.mjs --run`. It uses your Codex account and
-verifies that each model can retrieve a random value using Claude's Read tool.
+To check hosted GPT-6.3 Astra access, run
+`node scripts/verify-hosted-codex.mjs --run --astra-only`. This uses your
+Codex account and verifies that Astra can retrieve a random value through
+Claude's Read tool. Omit `--astra-only` to test GPT-6.2 Sol as a direct main
+route as well.
+
+### Verify hosted delegation
+
+From the checkout, with Claude Code and Codex logged in, run:
+
+```bash
+npm run test:hosted:delegation -- --run
+# To run only one profile:
+npm run test:hosted:delegation -- --run --effort medium
+```
+
+This consumes **both** accounts' usage. It is never part of CI. The default
+runs low first, then medium, stopping on the first failure. Each profile gets
+a fresh 12,000-line fixture and an unpredictable marker near the end. Opus 5.5
+delegates to the built-in general-purpose agent. Astra must read the marker
+through Claude's Read tool, edit it once, and return its UUID through Opus.
+The check compares the entire file, not just the marker.
+
+The report contains pass/fail checks and elapsed time, not prompts, paths,
+tokens, or transcripts. A pass requires the model name reported by the Codex
+app-server and the effort sent on its turn, plus matching tool calls and
+results. It doesn't measure the provider's internal reasoning or establish a
+success rate from two examples. Use the native upstreams for a hosted check:
+if your Codex configuration or network proxy substitutes another endpoint,
+the check verifies the endpoint you configured, not its identity.
+
+The probe uses restricted Claude tools, safe mode, an empty MCP configuration,
+and a temporary working directory. It keeps the native login stores in place
+and ignores saved Workflow env files (`CLAUDE_WORKFLOW_SKIP_USER_ENV=1`).
+It stops a profile after three minutes and does not automatically rerun it.
+Claude's turn and dollar limits apply to the coordinator; they are not a
+combined billing cap for both providers. On an authentication or quota error,
+restore access before explicitly retrying the failed effort.

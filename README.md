@@ -1,12 +1,13 @@
 # Claude Workflow
 
-Claude Workflow runs Claude Code through a per-launch loopback gateway. Fable 5.2
-handles the main session by default. Delegated agents run on GPT-6.2 Astra with
-max reasoning and the Codex long-context profile. The main session can also run
-directly on Codex, Kimi K3, Alibaba Qwen 3.8 Max, or DeepSeek V4.1 Flash.
+Claude Workflow lets you delegate work to GPT-6.3 Astra from Claude Code.
+By default, Fable 5.2 coordinates the session and Astra runs delegated tasks
+with max reasoning and long context. You can also [use Opus 5.5](#opus-coordinator-with-astra-runners)
+or [run the main session](#choose-a-main-route) on Codex, Kimi K3, Alibaba
+Qwen 3.8 Max, or DeepSeek V4.1 Flash.
 
-Claude Code remains the client and executes project tools and sessions. Protocol
-conversion happens locally and does not call another model. Third-party and
+Claude Code manages your session and runs the tools. A local gateway translates
+requests and responses without making an extra model call. Third-party and
 dedicated gateway credentials stay in the gateway process and are removed from
 Claude, Codex, and prerequisite-check child processes. Normal loopback
 Anthropic passthrough uses Claude's own credential; shared-secret Anthropic
@@ -25,11 +26,12 @@ represented safely across providers.
 - Node.js 22 or newer recommended, with npm (the gateway also runs on Node 20)
 - Git
 - [Claude Code](https://code.claude.com/docs/en/setup) 2.1.325 or newer
-- [Codex CLI](https://developers.openai.com/codex/cli) 0.171.0 or newer
+- [Codex CLI](https://developers.openai.com/codex/cli) 0.177.3 or newer
+  recommended for GPT-6.3 Astra; 0.171.0 minimum for compatible routes
 - macOS, Linux, or WSL 2
 
 The default Fable/Codex route requires both `claude auth login` and `codex login`,
-with access to Fable 5.2 and GPT-6.2 Astra on the respective accounts.
+with access to Fable 5.2 and GPT-6.3 Astra on the respective accounts.
 A direct Codex main route does not require Anthropic authentication. Kimi,
 Qwen, and DeepSeek use their own provider keys. Delegated Codex agents still
 require a Codex login.
@@ -45,7 +47,7 @@ allowing Git dependencies throughout the dependency tree:
 
 ```bash
 npm install --global --allow-git=root \
-  git+https://github.com/yshaaban/claude-workflow.git#v0.6.2
+  git+https://github.com/yshaaban/claude-workflow.git#v0.7.0
 ```
 
 Use a user-owned npm prefix, nvm, Volta, or another Node version manager if a
@@ -93,7 +95,13 @@ first, then run setup. Delegated Codex agents still require `codex login`.
 | Traffic | Claude-facing ID | Upstream | Context |
 | --- | --- | --- | ---: |
 | Main session | `claude-fable-5-2` | Anthropic Fable 5.2 | Native 1M |
-| Delegated agents | `codex-astra` | Codex `gpt-6.2-astra`, max reasoning | 828,400 usable |
+| Delegated agents | `codex-astra` | Codex `gpt-6.3-astra`, max reasoning | 828,400 usable |
+
+To select GPT-6.3 Astra after upgrading, run
+`claude-workflow config --agents astra`, then `claude-workflow doctor`.
+This keeps your coordinator and reasoning effort. The command saves the
+exact model ID. To stay on GPT-6.2 Astra, use `--agents gpt-6.2-astra`.
+The same settings apply to a direct Codex main session.
 
 Canonical Anthropic model IDs keep their native maximum, so the default Fable 5.2
 main session remains 1M. Claude's proactive compaction threshold is shared,
@@ -129,7 +137,7 @@ that explicitly inherit the main model remain exceptions. See
 
 ### Opus coordinator with Astra runners
 
-Use Opus 5.5 to plan the work and GPT-6.2 Astra to run delegated tasks:
+Use Opus 5.5 to plan the work and GPT-6.3 Astra to run delegated tasks:
 
 ```bash
 claude-workflow config --main opus --agents astra --effort medium
@@ -142,13 +150,18 @@ before starting the next session. Use `medium` for a larger reasoning budget.
 Both settings keep the runner on Astra. They do not change Opus's native
 effort, which you can set with `/effort` inside Claude Code.
 
-Astra is the supported GPT-6.2 runner. A saved GPT-6.2 Sol runner pin stops
+Astra is the only supported runner for GPT-6.2 and GPT-6.3. A saved Sol runner pin stops
 the launch with migration instructions. Run
 `claude-workflow config --agents astra --effort low` to replace it. This leaves
 an Anthropic coordinator unchanged. Older families remain selectable, including
 `terra` for `gpt-6.1-terra` and
 `luna` for `gpt-6-luna`. Explicit direct-main Sol routes can use a separate
 Astra runner.
+
+GPT-6.3 Astra supports `low`, `medium`, `high`, `xhigh`, `max`, `ultra`,
+and `persistent` in the Codex 0.177.3 catalog. [Persistent mode](docs/UPSTREAM_COMPATIBILITY.md#codex-effort)
+is for longer tasks, not a higher reasoning budget. It does not extend
+gateway timeouts or keep work running after the session closes.
 
 ### Native Ultracode mode
 
@@ -174,26 +187,23 @@ Claude Workflow reads the selected model's limits from
 window. It refreshes the online catalog only when the selected model is absent
 from the installed binary's catalog.
 
-Codex CLI 0.171.0 advertises these limits:
+The Codex CLI 0.177.3 catalog lists these limits:
 
 | Model and profile | Raw Codex window | Usable window exposed to Claude | Native compaction point |
 | --- | ---: | ---: | ---: |
-| Astra standard | 272,000 | 258,400 | 244,800 |
-| Sol standard (direct main only) | 500,000 | 475,000 | 450,000 |
-| Astra or Sol long | 872,000 | 828,400 | 784,800 |
+| GPT-6.3 or GPT-6.2 Astra, standard | 272,000 | 258,400 | 244,800 |
+| GPT-6.2 Sol, standard (direct main only) | 500,000 | 475,000 | 450,000 |
+| All three models, long | 872,000 | 828,400 | 784,800 |
 
 `long` is the Claude Workflow default. These values make Codex a long-context
 option without misreporting its exact window as 1,000,000 tokens.
 If a future Codex release changes the catalog, the gateway follows the installed
 catalog and clamps explicit overrides to the model's advertised maximum.
 
-If your catalog advertises a 1,000,000-token raw window with a 95% usable
-allowance, `--context long` exposes 950,000 tokens. No model in Codex 0.171.0's
-bundled catalog advertises that raw window. Run `codex debug models` to check
-the models available to your account. The
-[GPT-6.2 Astra API](https://developers.openai.com/api/docs/models/gpt-6.2-astra)
-advertises 1,050,000 tokens, but the installed Codex app-server catalog is the
-authority for this integration. A `[1m]` label does not enlarge that window.
+For example, if your catalog advertises a 1,000,000-token raw window with a
+95% usable allowance, `--context long` exposes 950,000 tokens. A `[1m]` label
+does not enlarge a catalog window. Run `codex debug models` to check your
+account's catalog.
 
 ## Choose a main route
 
@@ -382,7 +392,7 @@ Claude's selected permission mode still governs tool execution.
 In both per-session and shared mode, the gateway starts Codex with a private
 model catalog in direct tool mode. Codex's own patch, shell, MCP, and code-mode
 tools are disabled. Restart a shared gateway after an upstream update. Use the
-`codex` provider for GPT-6.2 tool calls. A direct OpenAI Chat Completions
+`codex` provider for GPT-6.3 and GPT-6.2 tool calls. A direct OpenAI Chat Completions
 route cannot carry those calls.
 
 Codex registers tools when a thread starts. In sessions with a Codex route,
@@ -400,7 +410,7 @@ contiguous prefix of numbered source lines plus an exact next offset. It never
 presents a head-and-tail preview as complete source. A page that reaches EOF
 is not evidence that earlier lines were read.
 
-The Codex CLI 0.171.0 bundled catalog declares a 10,000-token function-output policy.
+Codex 0.177.3 lists a 10,000-token tool-output limit for GPT-6.3 Astra.
 The Read guard stays below that history threshold with a page no larger than
 36,000 UTF-8 bytes. Malformed notices, mismatched paths or ranges, and dense
 single-line output fail closed without a coverage claim. Generic tool results
@@ -579,11 +589,7 @@ See [SECURITY.md](SECURITY.md) for reporting and the full security model.
 
 ## Troubleshooting
 
-- **Claude reports an effort override:** start a fresh session on the current
-  launcher, or run `claude-workflow-gateway reconcile` if you use shared mode.
-  Run `/effort status` to see the active effort. A Codex agent's `max` setting
-  should not override your Anthropic coordinator.
-Start with:
+Check which versions and routes your shell uses:
 
 ```bash
 claude-workflow --version
@@ -593,6 +599,10 @@ claude-workflow doctor
 claude-workflow config
 ```
 
+- **Claude reports an effort override:** start a fresh session on the current
+  launcher, or run `claude-workflow-gateway reconcile` if you use shared mode.
+  Run `/effort status` to see the active effort. A Codex agent's `max` setting
+  should not override your Anthropic coordinator.
 - **Claude reports `[claude-code:unrecognized_model]`:** check `/model` or
   `/status`. If each distinct selected route still appears by its exact ID and
   requests succeed, the diagnostic is cosmetic: Claude Code accepts only one
@@ -641,7 +651,7 @@ streaming, one-call passthrough, large tool results, provider contracts,
 installed Claude clean-home flows, WSL safety, packaging, and self-contained
 GitHub-tag global installation. Live provider calls are excluded from CI.
 
-CI tests Claude Code 2.1.325 and 2.1.330 with Codex CLI 0.171.0 for the required
+CI tests Claude Code 2.1.325 and 2.1.346 with Codex CLI 0.177.3 for the required
 installed-client contracts. A separate daily or manually triggered workflow
 tests current upstream releases and clean installs from the latest matching
 canonical and mirror tags. Its failures report compatibility drift; they do
@@ -652,32 +662,44 @@ filesystem. The hosted Linux matrix is not used as a substitute for WSL.
 See [SUPPORT.md](SUPPORT.md) for supported environments and known boundaries.
 See [Upstream compatibility](docs/UPSTREAM_COMPATIBILITY.md) for the model,
 context, and tool-isolation contracts and their upstream sources.
+To test your own accounts, run the [hosted Opus → Astra delegation check](docs/UPSTREAM_COMPATIBILITY.md#verify-hosted-delegation).
+It verifies that a worker can read and edit a 12,000-line fixture and return
+the result to Opus. It is opt-in and consumes both accounts' usage.
 
 ## Upgrade and uninstall
 
-Install the supported GitHub tag, verify the installed version, then run setup:
+Install the supported GitHub tag and check the version:
 
 ```bash
 npm install --global --allow-git=root \
-  git+https://github.com/yshaaban/claude-workflow.git#v0.6.2
+  git+https://github.com/yshaaban/claude-workflow.git#v0.7.0
 claude-workflow --version
-claude-workflow setup
 ```
 
-Upgrading preserves your settings. If you previously selected GPT-6.2 Sol for
-agents, run `claude-workflow config --agents astra --effort low`. If you set
-Sol in a shell or route-map override, update that override as well. Other
-supported runner pins need no changes. To select Fable and Astra explicitly:
+Upgrading keeps your saved settings. Before running setup, choose the row
+that applies to you:
+
+| Goal | Command |
+| --- | --- |
+| Keep a supported runner, including a saved GPT-6.2 Astra pin | No change needed |
+| Switch to GPT-6.3 Astra and keep your current effort | `claude-workflow config --agents astra` |
+| Replace a Sol runner with Astra at low effort | `claude-workflow config --agents astra --effort low` |
+| Return to GPT-6.2 Astra if your account lacks GPT-6.3 access | `claude-workflow config --agents gpt-6.2-astra --effort medium` |
+
+If your shell or custom route map selects Sol for agents, change that override
+too. The `--agents` option also sets the model for a direct Codex main session.
+It leaves an Anthropic coordinator unchanged.
+
+Check the selected route, then start a new session:
 
 ```bash
-claude-workflow config --main fable --agents astra --effort max --context long
-claude-workflow doctor
+claude-workflow setup
+claude-workflow config
 ```
 
 If setup reports an unsupported CLI, update that CLI using its installation
-method and rerun setup. Start a new Claude Workflow session after changing
-models. Shared-mode users should also run `claude-workflow-gateway reconcile`
-to apply route changes to a running daemon.
+method and rerun setup. For later configuration changes in shared mode, run
+`claude-workflow-gateway reconcile` to refresh a running daemon.
 
 Remove Claude Workflow with:
 

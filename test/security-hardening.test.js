@@ -75,6 +75,9 @@ function probeEnvironmentLoader(cwd, home, entrypoint, extraEnv = {}) {
   if (!Object.hasOwn(extraEnv, PROJECT_ENV_OPT_IN)) {
     delete env[PROJECT_ENV_OPT_IN];
   }
+  if (!Object.hasOwn(extraEnv, 'CLAUDE_WORKFLOW_SKIP_USER_ENV')) {
+    delete env.CLAUDE_WORKFLOW_SKIP_USER_ENV;
+  }
 
   const result = spawnSync(process.execPath, ['--input-type=module', '--eval', probe], {
     cwd,
@@ -660,6 +663,13 @@ test('workflow entrypoints ignore a repository .env unless the parent opts in', 
   assert.deepEqual(probeEnvironmentLoader(project, home, '/usr/local/bin/claude-workflow'), {
     marker: 'from-workflow-home',
   });
+  assert.deepEqual(probeEnvironmentLoader(project, home, '/usr/local/bin/claude-workflow', {
+    CLAUDE_WORKFLOW_SKIP_USER_ENV: '1',
+  }), { marker: '' });
+  await fsp.writeFile(path.join(project, '.env'), 'CLAUDE_WORKFLOW_SKIP_USER_ENV=1\n');
+  assert.deepEqual(probeEnvironmentLoader(project, home, '/usr/local/bin/claude-workflow', {
+    [PROJECT_ENV_OPT_IN]: 'true',
+  }), { marker: 'from-workflow-home' });
   assert.deepEqual(
     probeEnvironmentLoader(project, home, '/usr/local/bin/claude-workflow', {
       [PROJECT_MARKER]: 'from-parent',
