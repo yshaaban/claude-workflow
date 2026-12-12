@@ -17,6 +17,7 @@ import {
 } from '../gateway/codex-capabilities.js';
 import {
   DEFAULT_CODEX_MODEL,
+  codexLaunchPaths,
   envFlag,
   isGatewayLoopbackHost,
   loadGatewayConfig,
@@ -38,8 +39,10 @@ import {
 } from '../utils/child-env.js';
 import {
   CLAUDE_WORKFLOW_MANAGED_SETTINGS_ENV_NAMES,
+  claudeUserSettingsPath,
 } from '../utils/claude-config.js';
 import { codexCredentialStatus } from '../utils/codex-login.js';
+import { effectiveCodexHome } from '../utils/runtime-identity.js';
 import { MINIMUM_CLAUDE_VERSION, MINIMUM_CODEX_VERSION, versionAtLeast } from '../utils/cli-versions.js';
 import {
   anthropicModelLabel,
@@ -216,25 +219,34 @@ export function isWsl(env = process.env) {
 
 export function isWindowsMountedPath(value, mountInfo = null) {
   const normalized = String(value || '').replaceAll('\\', '/');
-  if (/^\/mnt\/[a-z](?:\/|$)/iu.test(normalized) || /\.exe$/iu.test(normalized)) {
-    return true;
-  }
-  if (process.platform !== 'linux' || !path.isAbsolute(normalized)) {
-    return false;
+  if (/^\/mnt\/[a-z](?:\/|$)/iu.test(normalized)) return true;
+  const exe = /\.exe$/iu.test(normalized);
+  if ((process.platform !== 'linux' && mountInfo === null) || !path.isAbsolute(normalized)) {
+    return exe;
   }
   try {
-    const content =
-      mountInfo ?? fs.readFileSync('/proc/self/mountinfo', 'utf8');
-    return unsafeWslInstallPaths([['candidate', normalized]], content).length !== 0;
+    const content = mountInfo ?? fs.readFileSync('/proc/self/mountinfo', 'utf8');
+    if (unsafeWslInstallPaths([['candidate', normalized]], content).length) return true;
+    if (!exe) return false;
+    // The npm installer names Claude's Linux ELF bin/claude.exe too. Inspect
+    // the file on native storage without running it or blocking on a FIFO.
+    const fd = fs.openSync(normalized, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
+    try {
+      const magic = Buffer.alloc(4);
+      return !fs.fstatSync(fd).isFile() || fs.readSync(fd, magic, 0, 4, 0) !== 4 ||
+        magic.readUInt32BE() !== 0x7f454c46;
+    } finally {
+      fs.closeSync(fd);
+    }
   } catch {
-    return false;
+    return exe;
   }
 }
 
 export function checkWorkflowPlatform(
   env = process.env,
-  codexCommand = 'codex',
-  cwd = process.cwd()
+  cwd = process.cwd(),
+  codex = codexLaunchPaths(env, cwd)
 ) {
   if (process.platform !== 'darwin' && process.platform !== 'linux') {
     return {
@@ -251,6 +263,18 @@ export function checkWorkflowPlatform(
     };
   }
 
+  let claudeDirectory;
+  try {
+    claudeDirectory = path.dirname(claudeUserSettingsPath(env));
+  } catch (error) {
+    return { ok: false, label: 'Platform WSL', detail: error.message };
+  }
+  // Both the private Claude settings file and the isolated Codex catalog use
+  // os.tmpdir(). Check the selected root, not lower-priority unused overrides.
+  const temporaryRoot = withProcessEnvironment(env, os.tmpdir);
+  if (!path.isAbsolute(temporaryRoot)) {
+    return { ok: false, label: 'Platform WSL', detail: 'Temporary directory must be an absolute Linux path.' };
+  }
   const unsafePaths = [];
   const pathCandidates = [
     ['Working directory', cwd],
@@ -258,7 +282,11 @@ export function checkWorkflowPlatform(
     ['Node.js', process.execPath],
     ['Claude Workflow', GATEWAY_MANAGER],
     ['Claude Code', findExecutable('claude', env, cwd)],
-    ['Codex', findExecutable(codexCommand, env, cwd)],
+    ['Codex', findExecutable(codex.command, env, codex.cwd)],
+    ['Codex working directory', codex.cwd !== cwd ? codex.cwd : null],
+    ['Codex home', effectiveCodexHome(env, codex.cwd)],
+    ['Claude configuration', claudeDirectory],
+    ['Temporary directory', temporaryRoot],
     ['Home directory', env.HOME || env.USERPROFILE || os.homedir()],
     [
       'Gateway state',
@@ -317,7 +345,7 @@ export function checkClaudeVersion(run = commandResult, env = process.env) {
     return {
       ok: false,
       label: 'Claude Code',
-      detail: 'Not found on PATH. Install Claude Code, then run `claude auth login`.',
+      detail: 'claude CLI not found on PATH. Install Claude Code, then run `claude auth login`.',
     };
   }
 
@@ -427,16 +455,19 @@ function inheritedWorkflowRoutingCheck(
   };
 }
 
-function codexCheck(commandName, run = commandResult, env = process.env) {
-  if (!findExecutable(commandName, env)) {
+export function checkCodexCli(commandName, { run = commandResult, env = process.env, cwd = process.cwd() } = {}) {
+  if (!findExecutable(commandName, env, cwd)) {
     return {
       ok: false,
       label: 'Codex CLI',
-      detail: `${commandName} was not found or is not executable. Install Codex, then run \`${commandName} login\`.`,
+      detail: `${commandName} not found or not executable. Install Codex, then run \`${commandName} login\`.`,
     };
   }
 
-  const versionResult = run(commandName, ['--version'], { env });
+  // Use the same working directory as catalog discovery and app-server.
+  // A relative wrapper or CODEX_HOME can otherwise resolve differently.
+  const runCodex = (command, args, options) => run(command, args, { ...options, cwd });
+  const versionResult = runCodex(commandName, ['--version'], { env });
   if (versionResult.status !== 0 || versionResult.error) {
     return {
       ok: false,
@@ -455,13 +486,13 @@ function codexCheck(commandName, run = commandResult, env = process.env) {
       detail: `Claude Workflow requires Codex CLI ${MINIMUM_CODEX_VERSION.join('.')} or newer. Update Codex and try again.`,
     };
   }
-  const status = codexCredentialStatus(commandName, run, env);
+  const status = codexCredentialStatus(commandName, runCodex, env);
   return status
     ? { ok: true, label: `Codex CLI ${version} (${status})` }
     : {
         ok: false,
         label: `Codex CLI ${version}`,
-        detail: `Not authenticated. Run \`${commandName} login\`.`,
+        detail: `${commandName} is not logged in. Run \`${commandName} login\` first.`,
       };
 }
 
@@ -539,7 +570,7 @@ export function effectiveConfigurationSummary(env = process.env, workflow) {
     }
     if (!isGatewayLoopbackHost(config.host) && !config.sharedSecret) {
       throw new Error(
-        `Gateway host ${config.host} is not loopback and has no shared secret. ` +
+        `ULTRATHINK_GATEWAY_HOST=${config.host} is not loopback and has no shared secret. ` +
           'Use 127.0.0.1 or configure ULTRATHINK_GATEWAY_SHARED_SECRET.'
       );
     }
@@ -550,7 +581,7 @@ export function effectiveConfigurationSummary(env = process.env, workflow) {
     ) {
       throw new Error(
         'Anthropic passthrough with a gateway shared secret requires ' +
-          'the dedicated ULTRATHINK_GATEWAY_ANTHROPIC_API_KEY.'
+          'the dedicated ULTRATHINK_GATEWAY_ANTHROPIC_API_KEY. Unset ULTRATHINK_GATEWAY_SHARED_SECRET for local OAuth usage.'
       );
     }
     const agentModel =
@@ -574,7 +605,9 @@ export function effectiveConfigurationSummary(env = process.env, workflow) {
         target: routeTargetSummary(mainRoute),
         ...(mainRoute.provider === 'codex' && {
           upstreamModel: mainRoute.upstreamModel,
-          catalogStatus: lookupCodexCatalogModel(config.codex.command, config.codex.cwd, mainRoute.upstreamModel, env).status,
+          catalogStatus: mainRoute.upstreamModel === subagentCapabilities?.model
+            ? subagentCapabilities.catalogStatus
+            : lookupCodexCatalogModel(config.codex.command, config.codex.cwd, mainRoute.upstreamModel, env).status,
         }),
       },
       agents: {
@@ -960,6 +993,11 @@ export function runConfigCommand(args, options = {}) {
     return;
   }
 
+  // Reading a profile or validating a change can invoke Codex to discover models.
+  // Unlike a launch, neither operation needs a working CLI or a logged-in account.
+  const platform = checkWorkflowPlatform();
+  if (!platform.ok) throw new Error(`${platform.label}: ${platform.detail}`);
+
   const writeOptions = ['main', 'agents', 'effort', 'context', 'permissions'].filter(
     (name) => parsed[name]
   );
@@ -1237,26 +1275,34 @@ export function runConfigCommand(args, options = {}) {
   }
 }
 
+// Configuration can be viewed and repaired offline. Only a launch or a
+// readiness check needs the selected routes to be present in the catalog.
+export function checkWorkflowRoutes(summary) {
+  const issues = [...new Set([summary.main, summary.agents]
+    .filter(route => route.provider === 'codex')
+    .map(route => codexCatalogIssue(route.catalogStatus, route.upstreamModel || route.model))
+    .filter(Boolean))];
+  return {
+    ok: issues.length === 0,
+    label: `Routing ${summary.main.name} main; ${summary.agents.name}/${summary.agents.effort} agents`,
+    ...(issues.length ? { detail: issues.join(' ') } : {}),
+  };
+}
+
 function diagnosticReport(options = {}) {
   const env = options.env || process.env;
   return withProcessEnvironment(env, function buildDiagnosticReport() {
+    const cwd = options.cwd || process.cwd();
+    const codex = codexLaunchPaths(env, cwd);
+    const platform = checkWorkflowPlatform(env, cwd, codex);
+    if (!platform.ok) return { checks: [platform], ok: false };
+
     let routeCheck;
     let summary = null;
-    let codexCommand = 'codex';
     try {
       const workflow = buildWorkflowGatewayConfig();
-      const { config } = workflow;
-      codexCommand = config.codex.command;
       summary = effectiveConfigurationSummary(process.env, workflow);
-      const issues = [...new Set([summary.main, summary.agents]
-        .filter(route => route.provider === 'codex')
-        .map(route => codexCatalogIssue(route.catalogStatus, route.upstreamModel || route.model))
-        .filter(Boolean))];
-      routeCheck = {
-        ok: issues.length === 0,
-        label: `Routing ${summary.main.name} main; ${summary.agents.name}/${summary.agents.effort} agents`,
-        ...(issues.length ? { detail: issues.join(' ') } : {}),
-      };
+      routeCheck = checkWorkflowRoutes(summary);
     } catch (error) {
       routeCheck = {
         ok: false,
@@ -1267,13 +1313,13 @@ function diagnosticReport(options = {}) {
 
     const run = options.run || commandResult;
     const checks = [
-      checkWorkflowPlatform(env, codexCommand, options.cwd || process.cwd()),
+      platform,
       nodeCheck(),
       inheritedWorkflowRoutingCheck(env, {
         migrationRequested: options.migrateShell === true,
       }),
       claudeCheck(run, env, summary?.main?.provider === 'anthropic'),
-      codexCheck(codexCommand, run, env),
+      checkCodexCli(codex.command, { run, env, cwd: codex.cwd }),
       routeCheck,
     ];
     if (summary?.main?.provider && summary.main.provider !== 'anthropic') {
@@ -1431,10 +1477,7 @@ export function validateSharedSetup(env = process.env, cwd = process.cwd()) {
     );
   }
 
-  const configuredCodexCommand = String(
-    env.ULTRATHINK_GATEWAY_CODEX_COMMAND || ''
-  ).trim();
-  const codexCommand = configuredCodexCommand || 'codex';
+  const { command: codexCommand } = codexLaunchPaths(env, cwd);
   const callerCodex = findExecutable(codexCommand, env, cwd);
   const sharedCodex = findExecutable(codexCommand, env, sharedStateDirectory);
   let sameCodexExecutable = false;

@@ -24,7 +24,9 @@ export function installedCliPolicy({
   args = ['--version'],
   env = process.env,
   minimumVersion,
-  timeout = 5_000,
+  // A freshly installed native binary can take longer on its first start.
+  // Match the launcher's version probe rather than failing a working install.
+  timeout = 10_000,
 }) {
   if (!command || !displayName) {
     throw new TypeError('installedCliPolicy requires command and displayName');

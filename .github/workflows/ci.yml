@@ -62,3 +62,10 @@ jobs:
           @anthropic-ai/claude-code@${{ matrix.claude }}
           @openai/codex@0.177.3
       - run: npm run -s test:upstream-compatibility
+      - name: Verify GPT-6.2 tool loops on the minimum supported CLIs
+        if: matrix.claude == '2.1.325'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex-floor" --no-audit --no-fund @openai/codex@0.171.0
+          export PATH="$RUNNER_TEMP/codex-floor/node_modules/.bin:$PATH"
+          test "$(codex --version)" = 'codex-cli 0.171.0'
+          node --test --test-name-pattern='via gpt-6\.2-' test/installed-codex-tool-loop.test.js

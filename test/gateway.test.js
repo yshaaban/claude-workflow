@@ -114,11 +114,16 @@ async function makeCodexLoginStatusCommand(filePath, statusText = 'Logged in', e
   await makeExecutable(
     filePath,
     '#!/bin/bash\n' +
+      'if [ "$1" = "--version" ]; then echo "codex-cli 0.177.3"; exit 0; fi\n' +
+      'if [ "$1 $2" = "debug models" ]; then\n' +
+      '  echo \'{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-5.6-sol"},{"slug":"gpt-custom"}]}\'\n' +
+      '  exit 0\n' +
+      'fi\n' +
       'if [ "$1" = "login" ] && [ "$2" = "status" ]; then\n' +
       `  echo ${JSON.stringify(statusText)}\n` +
       `  exit ${exitCode}\n` +
       'fi\n' +
-      'exit 0\n'
+      'exit 2\n'
   );
 }
 

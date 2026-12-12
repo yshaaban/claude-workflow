@@ -24,7 +24,8 @@ const CATALOG = { models: [{
   experimental_supported_tools: [],
 }] };
 
-async function fixture(t, { bundled = CATALOG, online = bundled, version = '0.171.0', failStartup = false, holdTurn = false, toolCall = false } = {}) {
+async function fixture(t, { bundled = CATALOG, online = bundled, version = '0.171.0', failStartup = false,
+  holdTurn = false, toolCall = false, config = { layers: [] } } = {}) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-tool-catalog-test-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 3 }));
   const command = path.join(directory, 'codex');
@@ -45,7 +46,7 @@ const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
 require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
   const message = JSON.parse(line);
   if (message.method === 'initialize') send({ id: message.id, result: { userAgent: 'codex_cli_rs/${version}' } });
-  if (message.method === 'config/read') send({ id: message.id, result: { layers: [] } });
+  if (message.method === 'config/read') send({ id: message.id, result: ${JSON.stringify(config)} });
   if (message.method === 'thread/start') {
     log({ event: 'thread', params: message.params });
     send({ id: message.id, result: { thread: { id: 'thread' }, model: ${JSON.stringify(MODEL)} } });
@@ -232,6 +233,20 @@ test('failed app-server startup and obsolete versions clean their snapshots', PO
     const start = (await f.calls()).find((entry) => entry.event === 'start');
     assert.ok(start.catalogPath);
     await assert.rejects(fs.access(path.dirname(start.catalogPath)), { code: 'ENOENT' });
+  }
+});
+
+test('isolated threads require usable config layers before starting', POSIX_ONLY, async t => {
+  for (const config of [null, {}, { layers: {} }, { layers: [null] },
+    { layers: [{ config: { mcp_servers: [] } }] }, { layers: [{ config: { plugins: 'opaque' } }] }]) {
+    const f = await fixture(t, { config });
+    const instance = manager(t, f);
+    await assert.rejects(run(instance), /cannot isolate Codex tools.*config\/read/u);
+    await instance.close();
+    const calls = await f.calls();
+    assert.ok(!calls.some(entry => entry.event === 'thread'));
+    const start = calls.find(entry => entry.event === 'start');
+    await assert.rejects(fs.access(start.catalogPath), { code: 'ENOENT' });
   }
 });
 

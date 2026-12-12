@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1 - 2026-12-12
+
+- Check Codex versions and model availability before launching Claude. On WSL,
+  check paths before probing either CLI and recognize Linux ELF builds of `claude.exe`.
+- Keep failed Claude and MCP tools distinguishable from successful results on
+  the next Codex request. Reject malformed calls and ignore stale thread events.
+- Preserve native error bodies and retry hints, keep quiet streams alive and
+  report interrupted app-server startup without waiting for a timeout.
+
 ## 0.7.0 - 2026-12-12
 
 - Use GPT-6.3 Astra for new installations and `--agents astra`. The Claude

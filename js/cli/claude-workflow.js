@@ -1,11 +1,9 @@
 #!/usr/bin/env node
 
 import { spawn } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
 import process from 'node:process';
 
-import { envFlag, isGatewayLoopbackHost } from '../gateway/config.js';
+import { envFlag } from '../gateway/config.js';
 import { resolveModelRoute } from '../gateway/model-routing.js';
 import { createGatewayServer } from '../gateway/server.js';
 import {
@@ -17,13 +15,16 @@ import {
 } from '../gateway/workflow-config.js';
 import {
   checkClaudeVersion,
+  checkCodexCli,
   checkWorkflowPlatform,
+  checkWorkflowRoutes,
+  effectiveConfigurationSummary,
   runConfigCommand,
   runDoctorCommand,
   runSetupCommand,
 } from './onboarding.js';
 import { environmentWithoutGatewayCredentials } from '../utils/child-env.js';
-import { codexCredentialStatus } from '../utils/codex-login.js';
+import { PACKAGE_VERSION } from '../utils/cli-versions.js';
 import {
   CLAUDE_WORKFLOW_MANAGED_SETTINGS_ENV_NAMES,
   buildClaudeSettingsOverrideEnvironment,
@@ -84,33 +85,6 @@ function shouldPrintStack() {
 
 function printError(message) {
   process.stderr.write(`claude-workflow: ${message}\n`);
-}
-
-function isExecutableCommand(commandName) {
-  if (path.isAbsolute(commandName) || commandName.includes(path.sep)) {
-    try {
-      fs.accessSync(commandName, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  const pathValue = process.env.PATH || '';
-  for (const candidate of pathValue.split(path.delimiter)) {
-    if (!candidate) {
-      continue;
-    }
-
-    try {
-      fs.accessSync(path.join(candidate, commandName), fs.constants.X_OK);
-      return true;
-    } catch {
-      continue;
-    }
-  }
-
-  return false;
 }
 
 function describeGatewayListenError(error, config) {
@@ -251,11 +225,6 @@ function isVersionRequest(rawArgs) {
   return rawArgs.length === 1 && (rawArgs[0] === '--version' || rawArgs[0] === '-V');
 }
 
-function packageVersion() {
-  const packagePath = new URL('../../package.json', import.meta.url);
-  return JSON.parse(fs.readFileSync(packagePath, 'utf8')).version;
-}
-
 function waitForServer(server) {
   if (server.listening) {
     return Promise.resolve();
@@ -326,47 +295,22 @@ function buildClaudeArgs(
   return nextArgs;
 }
 
-function assertPreflight(config, mainRoute) {
-  const platform = checkWorkflowPlatform(process.env, config.codex.command);
-  if (!platform.ok) {
-    throw new Error(`${platform.label}: ${platform.detail}`);
-  }
-
-  if (!isGatewayLoopbackHost(config.host) && !config.sharedSecret) {
-    throw new Error(
-      `ULTRATHINK_GATEWAY_HOST=${config.host} is not loopback. Set ULTRATHINK_GATEWAY_SHARED_SECRET for non-local binds, or use 127.0.0.1 for local workflow launches.`
-    );
-  }
-
-  const requiredCommands = [
-    { command: 'claude', error: 'claude CLI not found on PATH' },
-    {
-      command: config.codex.command,
-      error: `${config.codex.command} not found or not executable`,
-    },
-  ];
-
-  for (const requirement of requiredCommands) {
-    if (!isExecutableCommand(requirement.command)) {
-      throw new Error(requirement.error);
-    }
-  }
-
+function assertPreflight(workflow) {
+  const { config } = workflow;
+  const summary = effectiveConfigurationSummary(process.env, workflow);
   const claudeVersion = checkClaudeVersion();
   if (!claudeVersion.ok) {
     throw new Error(`${claudeVersion.label}: ${claudeVersion.detail}`);
   }
 
-  if (!codexCredentialStatus(config.codex.command)) {
-    throw new Error(
-      `${config.codex.command} is not logged in. Run \`${config.codex.command} login\` first.`
-    );
+  const codex = checkCodexCli(config.codex.command, { cwd: config.codex.cwd });
+  if (!codex.ok) {
+    throw new Error(`${codex.label}: ${codex.detail}`);
   }
 
-  if (config.sharedSecret && mainRoute.provider === 'anthropic' && !config.anthropic.apiKey) {
-    throw new Error(
-      'ULTRATHINK_GATEWAY_SHARED_SECRET is set, so the gateway cannot forward Claude OAuth upstream for Anthropic passthrough. Set the dedicated ULTRATHINK_GATEWAY_ANTHROPIC_API_KEY on the gateway, or unset ULTRATHINK_GATEWAY_SHARED_SECRET for local OAuth usage.'
-    );
+  const routes = checkWorkflowRoutes(summary);
+  if (!routes.ok) {
+    throw new Error(routes.detail);
   }
 }
 
@@ -468,7 +412,7 @@ async function main() {
     return;
   }
   if (isVersionRequest(rawArgs)) {
-    process.stdout.write(`${packageVersion()}\n`);
+    process.stdout.write(`${PACKAGE_VERSION}\n`);
     return;
   }
 
@@ -495,20 +439,21 @@ async function main() {
     claudeArgs, claudeEffortRequested, interactiveSession, promptArgs, skipPermissions,
   } = parseCliArgs(rawArgs);
 
-  const { config, mainModelId, rawSubagentModelId, subagentModelId, subagentRoute } =
-    buildWorkflowGatewayConfig();
+  // Building the workflow consults the Codex catalog, so the platform check
+  // must run first, even before a coordinator-only session.
+  const platform = checkWorkflowPlatform();
+  if (!platform.ok) {
+    throw new Error(`${platform.label}: ${platform.detail}`);
+  }
+  const workflow = buildWorkflowGatewayConfig();
+  const { config, mainModelId, rawSubagentModelId, subagentModelId, subagentRoute } = workflow;
   const resolvedMainRoute = resolveModelRoute(mainModelId, config);
   if (claudeEffortRequested && resolvedMainRoute.claudeEffort) {
     throw new Error(
       '--effort is managed by claude-workflow for this provider preset so its required client effort stays consistent'
     );
   }
-  // Fail fast on launcher-managed subagent routes before starting Claude.
-  resolveModelRoute(rawSubagentModelId, config);
-  if (subagentModelId !== rawSubagentModelId) {
-    resolveModelRoute(subagentModelId, config);
-  }
-  assertPreflight(config, resolvedMainRoute);
+  assertPreflight(workflow);
 
   let runtime = null;
   let claudeChild = null;

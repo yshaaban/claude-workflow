@@ -112,6 +112,48 @@ test('Read image output is never parsed as numbered source or truncated mid-imag
   assert.equal(denied.contentItems, undefined);
 });
 
+test('tool failures remain visible to Codex even with no text or a truncated result', () => {
+  const call = { ...pendingRead(), tool: 'mcp__example__lookup' };
+  const result = (text, bytes, error = true) =>
+    prepareCodexToolResult(requestWithToolResult(text, [], error), call, bytes).limitedToolResult;
+  assert.equal(result('', Infinity).text.trim(), 'Tool error:');
+  assert.equal(result('42', Infinity).text, 'Tool error: 42');
+  assert.equal(result('42', Infinity, false).text, '42');
+  for (const bytes of [0, 1, 5, 7, 11, 12, 16, 160]) {
+    const output = result('水😀'.repeat(200), bytes);
+    assert.ok(Buffer.byteLength(output.text) <= bytes);
+    assert.equal(output.truncated, true);
+    assert.doesNotMatch(output.text, /\uFFFD/u);
+    if (bytes >= 5) assert.match(output.text, /^(?:Tool error: |Error)/u);
+  }
+  const read = prepare({ text: '1\tnot a page', isError: true }).limitedToolResult;
+  assert.match(read.text, /^Tool error: 1\tnot a page/u);
+  assert.equal(read.readCoverageVerified, false);
+});
+
+test('mixed error results charge the status against the byte cap without splitting image data', () => {
+  const text = [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'YQ==' } },
+    { type: 'text', text: '水' },
+  ];
+  const bytes = Buffer.byteLength('Tool error: data:image/png;base64,YQ==水');
+  const result = prepare({ text, isError: true, maxBytes: bytes }).limitedToolResult;
+  assert.deepEqual(result.contentItems, [
+    { type: 'inputText', text: 'Tool error: ' },
+    { type: 'inputImage', imageUrl: 'data:image/png;base64,YQ==' },
+    { type: 'inputText', text: '水' },
+  ]);
+  assert.equal(result.bytes, bytes);
+  const denied = prepare({ text, isError: true, maxBytes: bytes - 1 }).limitedToolResult;
+  assert.match(denied.text, /^Tool error: Image omitted:/u);
+  assert.equal(denied.contentItems, undefined);
+  assert.ok(denied.bytes < bytes);
+  for (const mode of ['latest', 'transcript']) {
+    const rebuilt = replay(requestWithToolResult(text, [], true), { toolResultMaxBytes: bytes - 1 }, mode);
+    assert.ok(rebuilt.endsWith(denied.text));
+  }
+});
+
 test('no PARTIAL banner never proves whole-file completeness', () => {
   const result = prepare({
     text: '1\tWarning: source text mentions a file offset\n2\tstill ordinary source',
@@ -386,7 +428,7 @@ test('generic text replay obeys the same per-result and cumulative caps as a liv
   for (const [id, tool] of [['a', 'Bash'], ['b', 'Grep']]) {
     body.messages.push(
       { role: 'assistant', content: [{ type: 'tool_use', id, name: tool, input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: raw }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: raw, is_error: id === 'a' }] },
     );
   }
   const expected = (id, tool, budget) => prepareCodexToolResult(
@@ -395,7 +437,7 @@ test('generic text replay obeys the same per-result and cumulative caps as a liv
   const config = { inputMaxTokens: 10_000, toolResultMaxBytes: 128, toolResultWindowMaxBytes: 200 };
   for (const mode of ['transcript', 'latest']) {
     const text = replay(body, config, mode);
-    const first = '[tool_result a]\n' + expected('a', 'Bash', 128);
+    const first = '[tool_result a error]\n' + expected('a', 'Bash', 128);
     assert.equal(text.includes(first), mode === 'transcript', mode);
     assert.ok(text.endsWith('[tool_result b]\n' + expected('b', 'Grep', 72)), mode);
     assert.doesNotMatch(text, /a{128}/u);
